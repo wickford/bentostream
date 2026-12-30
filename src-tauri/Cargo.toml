@@ -1,0 +1,25 @@
+[package]
+name = "bentostream"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "BentoStream desktop application shell built with Tauri 2 and WebView2."
+
+[lib]
+name = "bentostream_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow.workspace = true
+bentostream-core = { path = "../crates/bentostream-core" }
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", features = [] }
+tauri-plugin-shell = "2"
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true

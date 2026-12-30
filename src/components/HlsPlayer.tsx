@@ -1,0 +1,436 @@
+import React, { useEffect, useRef, useState } from "react";
+import Hls from "hls.js";
+import {
+  Headphones,
+  Maximize,
+  Minimize,
+  Pause,
+  PictureInPicture2,
+  Play,
+  RefreshCw,
+  Tv2,
+  Volume2,
+  VolumeX,
+  X,
+} from "lucide-react";
+import { getHlsMasterUrl } from "../api/client";
+
+interface QualityLevel {
+  index: number;
+  label: string;
+  height: number;
+  bitrate: number;
+  codec: string;
+}
+
+interface HlsPlayerProps {
+  channel: string;
+  lowLatency: boolean;
+  isFocused: boolean;
+  multiCount: number;
+  theaterMode: boolean;
+  onFocus: () => void;
+  onClose?: () => void;
+  onToggleTheater: () => void;
+  onTelemetry?: (info: { resolution: string; codec: string; latencySec: number | null }) => void;
+}
+
+export const HlsPlayer: React.FC<HlsPlayerProps> = ({
+  channel,
+  lowLatency,
+  isFocused,
+  multiCount,
+  theaterMode,
+  onFocus,
+  onClose,
+  onToggleTheater,
+  onTelemetry,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const hlsRef = useRef<Hls | null>(null);
+
+  const [status, setStatus] = useState<"loading" | "playing" | "error">("loading");
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [paused, setPaused] = useState(false);
+  const [muted, setMuted] = useState(multiCount > 1 && !isFocused);
+  const [volume, setVolume] = useState(0.8);
+  const [levels, setLevels] = useState<QualityLevel[]>([]);
+  const [currentLevel, setCurrentLevel] = useState<number>(-1);
+  const [audioOnly, setAudioOnly] = useState(false);
+  const [latencySec, setLatencySec] = useState<number | null>(null);
+  const [activeCodec, setActiveCodec] = useState<string>("");
+  const [activeRes, setActiveRes] = useState<string>("");
+  const [reloadNonce, setReloadNonce] = useState(0);
+
+  // Sync mute state when switching multi-view focus
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.muted = muted;
+      videoRef.current.volume = volume;
+    }
+  }, [muted, volume]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const video = videoRef.current;
+    if (!video) return;
+
+    setStatus("loading");
+    setErrorMsg(null);
+    setLevels([]);
+    setCurrentLevel(-1);
+
+    const destroyExisting = () => {
+      if (hlsRef.current) {
+        hlsRef.current.destroy();
+        hlsRef.current = null;
+      }
+    };
+
+    const startPlayback = async () => {
+      destroyExisting();
+      const masterUrl = await getHlsMasterUrl(channel, Date.now());
+      if (cancelled) return;
+
+      if (Hls.isSupported()) {
+        const hls = new Hls({
+          lowLatencyMode: lowLatency,
+          liveSyncDurationCount: lowLatency ? 2 : 3,
+          liveMaxLatencyDurationCount: lowLatency ? 5 : 8,
+          maxBufferLength: 16,
+          backBufferLength: 10,
+          enableWorker: true,
+        });
+        hlsRef.current = hls;
+
+        hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+          if (cancelled) return;
+          const mapped: QualityLevel[] = data.levels.map((lvl, idx) => {
+            const fps = lvl.frameRate ? Math.round(lvl.frameRate) : "";
+            const label =
+              lvl.name ||
+              (lvl.height ? `${lvl.height}p${fps}` : lvl.bitrate < 200000 ? "Audio Only" : `Level ${idx}`);
+            return {
+              index: idx,
+              label,
+              height: lvl.height || 0,
+              bitrate: lvl.bitrate || 0,
+              codec: lvl.videoCodec || lvl.audioCodec || "",
+            };
+          });
+          setLevels(mapped);
+          setStatus("playing");
+          video.muted = muted;
+          video.play().catch(() => {
+            // Autoplay with audio may be blocked in browser preview — retry muted cleanly
+            setMuted(true);
+            video.muted = true;
+            video.play().catch(() => {});
+          });
+        });
+
+        hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
+          const lvl = hls.levels[data.level];
+          if (lvl) {
+            const fps = lvl.frameRate ? Math.round(lvl.frameRate) : "";
+            const res = lvl.height ? `${lvl.height}p${fps}` : "Audio";
+            const codec = (lvl.videoCodec || lvl.audioCodec || "").split(".")[0];
+            setActiveRes(res);
+            setActiveCodec(codec);
+            onTelemetry?.({ resolution: res, codec, latencySec: hls.latency ?? null });
+          }
+        });
+
+        hls.on(Hls.Events.ERROR, (_evt, data) => {
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+            const code = data.response?.code ?? 0;
+            if (code >= 400 || data.details === Hls.ErrorDetails.MANIFEST_LOAD_ERROR) {
+              setStatus("error");
+              setErrorMsg(
+                code === 502 || code === 404
+                  ? `${channel} appears to be offline or the upstream playlist could not be fetched.`
+                  : `Could not load proxied HLS stream for ${channel} (HTTP ${code || "network error"}).`
+              );
+              hls.destroy();
+            } else {
+              hls.startLoad();
+            }
+          } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            hls.recoverMediaError();
+          } else {
+            setStatus("error");
+            setErrorMsg(`Playback error: ${data.details}`);
+            hls.destroy();
+          }
+        });
+
+        hls.loadSource(masterUrl);
+        hls.attachMedia(video);
+      } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = masterUrl;
+        video.addEventListener("loadedmetadata", () => {
+          setStatus("playing");
+          video.play().catch(() => {});
+        });
+      } else {
+        setStatus("error");
+        setErrorMsg("HLS playback is not supported in this browser runtime.");
+      }
+    };
+
+    startPlayback().catch((err) => {
+      if (!cancelled) {
+        setStatus("error");
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    });
+
+    const latencyTimer = window.setInterval(() => {
+      const hls = hlsRef.current;
+      if (hls && typeof hls.latency === "number" && !Number.isNaN(hls.latency)) {
+        const rounded = Math.max(0, Math.round(hls.latency * 10) / 10);
+        setLatencySec(rounded);
+      }
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(latencyTimer);
+      destroyExisting();
+    };
+  }, [channel, lowLatency, reloadNonce]);
+
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      v.play().catch(() => {});
+      setPaused(false);
+    } else {
+      v.pause();
+      setPaused(true);
+    }
+  };
+
+  const handleQualityChange = (idx: number) => {
+    setCurrentLevel(idx);
+    if (hlsRef.current) {
+      hlsRef.current.currentLevel = idx;
+    }
+  };
+
+  const jumpToLiveEdge = () => {
+    const v = videoRef.current;
+    const hls = hlsRef.current;
+    if (!v) return;
+    if (hls?.liveSyncPosition) {
+      v.currentTime = hls.liveSyncPosition;
+    } else if (v.seekable.length > 0) {
+      v.currentTime = v.seekable.end(v.seekable.length - 1);
+    }
+    v.play().catch(() => {});
+    setPaused(false);
+  };
+
+  const togglePiP = async () => {
+    const v = videoRef.current;
+    if (!v) return;
+    try {
+      if (document.pictureInPictureElement) {
+        await document.exitPictureInPicture();
+      } else if (document.pictureInPictureEnabled) {
+        await v.requestPictureInPicture();
+      }
+    } catch {
+      // ignore PiP rejection
+    }
+  };
+
+  const toggleFullscreen = async () => {
+    const el = containerRef.current;
+    if (!el) return;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else {
+        await el.requestFullscreen();
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const toggleAudioOnly = () => {
+    const next = !audioOnly;
+    setAudioOnly(next);
+    const hls = hlsRef.current;
+    if (hls && levels.length > 0) {
+      if (next) {
+        // Switch to lowest bitrate level (audio-only / 160p) to conserve bandwidth
+        const lowest = [...levels].sort((a, b) => a.bitrate - b.bitrate)[0];
+        if (lowest) {
+          hls.currentLevel = lowest.index;
+          setCurrentLevel(lowest.index);
+        }
+      } else {
+        hls.currentLevel = -1;
+        setCurrentLevel(-1);
+      }
+    }
+  };
+
+  return (
+    <div
+      ref={containerRef}
+      className={`hls-player-card ${isFocused ? "focused" : ""} ${paused ? "controls-visible" : ""}`}
+      onClick={onFocus}
+    >
+      <video
+        ref={videoRef}
+        className="hls-video"
+        playsInline
+        onPlay={() => setPaused(false)}
+        onPause={() => setPaused(true)}
+        onDoubleClick={toggleFullscreen}
+      />
+
+      {audioOnly && status === "playing" && (
+        <div className="audio-only-stage">
+          <Headphones size={42} color="var(--accent-vermilion)" />
+          <div style={{ fontWeight: 700, fontSize: 16 }}>{channel} · Audio-Only Mode</div>
+          <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
+            Lowest bandwidth HLS track active via local ad-filtering proxy
+          </div>
+          <button className="pill-btn" onClick={toggleAudioOnly}>
+            Restore Video
+          </button>
+        </div>
+      )}
+
+      {status === "loading" && (
+        <div className="player-state-banner">
+          <RefreshCw size={26} color="var(--accent-vermilion)" />
+          <h3>Connecting to {channel}…</h3>
+          <p>Negotiating clean playback token and rewriting HLS playlist through local proxy.</p>
+        </div>
+      )}
+
+      {status === "error" && (
+        <div className="player-state-banner">
+          <Tv2 size={28} color="var(--accent-amber)" />
+          <h3>Stream Unavailable</h3>
+          <p>{errorMsg}</p>
+          <button
+            className="pill-btn primary"
+            onClick={() => setReloadNonce((n) => n + 1)}
+          >
+            <RefreshCw size={13} />
+            Retry Clean Stream
+          </button>
+        </div>
+      )}
+
+      <div className="player-overlay-top">
+        <div className="player-ctrl-group">
+          <button className="live-edge-btn" onClick={jumpToLiveEdge} title="Jump to live edge">
+            <span className="live-pulse-dot" />
+            <span>{channel}</span>
+            {latencySec !== null && (
+              <span style={{ color: "var(--ink-secondary)" }}>{latencySec.toFixed(1)}s</span>
+            )}
+          </button>
+          {activeRes && (
+            <span className="meta-chip mono" style={{ background: "rgba(18,21,25,0.82)" }}>
+              {activeRes}
+              {activeCodec ? ` · ${activeCodec}` : ""}
+            </span>
+          )}
+        </div>
+
+        <div className="player-ctrl-group">
+          <button
+            className="player-btn"
+            onClick={() => setReloadNonce((n) => n + 1)}
+            title="Rotate clean stream token & reload HLS"
+          >
+            <RefreshCw size={13} />
+            Refresh Token
+          </button>
+          {onClose && multiCount > 1 && (
+            <button className="player-btn" onClick={onClose} title="Remove from Bento grid">
+              <X size={14} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="player-overlay-bottom" onClick={(e) => e.stopPropagation()}>
+        <div className="player-ctrl-group">
+          <button className="player-btn" onClick={togglePlay} title={paused ? "Play" : "Pause"}>
+            {paused ? <Play size={15} /> : <Pause size={15} />}
+          </button>
+          <button
+            className="player-btn"
+            onClick={() => setMuted((m) => !m)}
+            title={muted ? "Unmute" : "Mute"}
+          >
+            {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
+          </button>
+          <input
+            type="range"
+            className="volume-slider"
+            min={0}
+            max={1}
+            step={0.05}
+            value={muted ? 0 : volume}
+            onChange={(e) => {
+              const v = parseFloat(e.target.value);
+              setVolume(v);
+              if (v > 0 && muted) setMuted(false);
+            }}
+            aria-label="Volume"
+          />
+        </div>
+
+        <div className="player-ctrl-group">
+          <select
+            className="quality-select"
+            value={currentLevel}
+            onChange={(e) => handleQualityChange(Number(e.target.value))}
+            aria-label="Stream quality"
+          >
+            <option value={-1}>Auto ({activeRes || "HLS"})</option>
+            {levels.map((lvl) => (
+              <option key={lvl.index} value={lvl.index}>
+                {lvl.label}
+              </option>
+            ))}
+          </select>
+
+          <button
+            className={`player-btn ${audioOnly ? "active" : ""}`}
+            onClick={toggleAudioOnly}
+            title="Audio-Only mode"
+          >
+            <Headphones size={14} />
+          </button>
+          <button className="player-btn" onClick={togglePiP} title="Picture-in-Picture">
+            <PictureInPicture2 size={14} />
+          </button>
+          <button
+            className={`player-btn ${theaterMode ? "active" : ""}`}
+            onClick={onToggleTheater}
+            title="Theater mode"
+          >
+            {theaterMode ? <Minimize size={14} /> : <Maximize size={14} />}
+          </button>
+          <button className="player-btn" onClick={toggleFullscreen} title="Fullscreen">
+            FS
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,218 @@
+import type {
+  AdblockStatusResponse,
+  AppSettings,
+  ChannelStatus,
+  DeviceAuthPollResult,
+  DeviceAuthStart,
+  EmoteBundle,
+  FolderStore,
+  HealthResponse,
+  IrcCredentials,
+  ManifestStatus,
+  PipelineProbeResult,
+  PublicAuthSession,
+} from "../types";
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: unknown;
+  }
+}
+
+let cachedBaseUrl: string | null = null;
+
+export function isTauriDesktop(): boolean {
+  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__);
+}
+
+/**
+ * Resolves the local Rust proxy base URL.
+ * - In Tauri 2 desktop mode: asks the Rust backend for its ephemeral 127.0.0.1 port.
+ * - In Vite dev / standalone server mode: uses same-origin relative paths ("").
+ */
+export async function resolveApiBase(): Promise<string> {
+  if (cachedBaseUrl !== null) return cachedBaseUrl;
+  if (isTauriDesktop()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const base = await invoke<string>("get_proxy_base_url");
+      cachedBaseUrl = base.replace(/\/$/, "");
+      return cachedBaseUrl;
+    } catch {
+      cachedBaseUrl = "http://127.0.0.1:14280";
+      return cachedBaseUrl;
+    }
+  }
+  cachedBaseUrl = "";
+  return cachedBaseUrl;
+}
+
+export async function getHlsMasterUrl(channel: string, cacheBust?: number): Promise<string> {
+  const base = await resolveApiBase();
+  const suffix = cacheBust ? `?t=${cacheBust}` : "";
+  return `${base}/api/hls/${encodeURIComponent(channel.toLowerCase())}/master.m3u8${suffix}`;
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const base = await resolveApiBase();
+  const resp = await fetch(`${base}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  const text = await resp.text();
+  if (!resp.ok) {
+    let msg = `Request failed (${resp.status})`;
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed?.error) msg = parsed.error;
+    } catch {
+      if (text) msg = text;
+    }
+    throw new Error(msg);
+  }
+  return text ? (JSON.parse(text) as T) : (undefined as T);
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauriDesktop()) {
+    try {
+      const { open } = await import("@tauri-apps/plugin-shell");
+      await open(url);
+      return;
+    } catch {
+      // Fallback to browser window
+    }
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+}
+
+export async function launchRouteASpike(
+  injectScript: boolean,
+  targetUrl?: string
+): Promise<string> {
+  if (!isTauriDesktop()) {
+    throw new Error(
+      "Route A WebView2 Spike requires the Tauri desktop .exe (running in browser preview mode)."
+    );
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("open_route_a_spike", {
+    injectScript,
+    targetUrl: targetUrl ?? null,
+  });
+}
+
+export const api = {
+  health: () => request<HealthResponse>("/api/health"),
+
+  // Folders
+  getFolders: () => request<FolderStore>("/api/folders"),
+  replaceFolders: (store: FolderStore) =>
+    request<FolderStore>("/api/folders", {
+      method: "PUT",
+      body: JSON.stringify(store),
+    }),
+  createFolder: (name: string, color: string) =>
+    request<FolderStore>("/api/folders", {
+      method: "POST",
+      body: JSON.stringify({ name, color }),
+    }),
+  updateFolder: (
+    id: string,
+    patch: Partial<{ name: string; color: string; collapsed: boolean; order: number; channels: string[] }>
+  ) =>
+    request<FolderStore>(`/api/folders/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteFolder: (id: string) =>
+    request<FolderStore>(`/api/folders/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  addChannel: (login: string, folder_id: string | null) =>
+    request<FolderStore>("/api/folders/channel", {
+      method: "POST",
+      body: JSON.stringify({ login, folder_id }),
+    }),
+  removeChannel: (login: string) =>
+    request<FolderStore>(`/api/folders/channel/${encodeURIComponent(login)}`, {
+      method: "DELETE",
+    }),
+  moveChannel: (login: string, target_folder_id: string | null) =>
+    request<FolderStore>("/api/folders/move-channel", {
+      method: "POST",
+      body: JSON.stringify({ login, target_folder_id }),
+    }),
+  togglePin: (login: string) =>
+    request<FolderStore>("/api/folders/pin", {
+      method: "POST",
+      body: JSON.stringify({ login }),
+    }),
+  importFolders: (json: string, merge = true) =>
+    request<FolderStore>("/api/folders/import", {
+      method: "POST",
+      body: JSON.stringify({ json, merge }),
+    }),
+
+  // Settings
+  getSettings: () => request<AppSettings>("/api/settings"),
+  updateSettings: (settings: AppSettings) =>
+    request<AppSettings>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+
+  // Twitch Live & Discovery
+  getTopStreams: (limit = 24) => request<ChannelStatus[]>(`/api/twitch/live-top?limit=${limit}`),
+  getChannelsStatus: (logins?: string[]) => {
+    const q = logins && logins.length > 0 ? `?logins=${encodeURIComponent(logins.join(","))}` : "";
+    return request<ChannelStatus[]>(`/api/twitch/channels${q}`);
+  },
+  searchChannels: (q: string) =>
+    request<ChannelStatus[]>(`/api/twitch/search?q=${encodeURIComponent(q)}`),
+  getChannelEmotes: (channelId: string) =>
+    request<EmoteBundle>(`/api/twitch/emotes/${encodeURIComponent(channelId)}`),
+
+  // OAuth Device Code Flow
+  getAuthSession: () => request<PublicAuthSession | null>("/api/auth/session"),
+  getIrcCredentials: () => request<IrcCredentials>("/api/auth/irc-credentials"),
+  clearAuthSession: () => request<{ ok: boolean }>("/api/auth/session", { method: "DELETE" }),
+  startDeviceAuth: (client_id?: string) =>
+    request<DeviceAuthStart>("/api/auth/device/start", {
+      method: "POST",
+      body: JSON.stringify({ client_id: client_id ?? null }),
+    }),
+  pollDeviceAuth: (device_code: string, client_id?: string) =>
+    request<DeviceAuthPollResult>("/api/auth/device/poll", {
+      method: "POST",
+      body: JSON.stringify({ device_code, client_id: client_id ?? null }),
+    }),
+  syncFollows: () =>
+    request<{ synced: number; folders: FolderStore }>("/api/auth/sync-follows", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  // Ad-Block Engine
+  getAdblockStatus: () => request<AdblockStatusResponse>("/api/adblock/status"),
+  checkAdblockUpdate: (remote_url?: string) =>
+    request<ManifestStatus>("/api/adblock/check-update", {
+      method: "POST",
+      body: JSON.stringify({ remote_url: remote_url ?? null }),
+    }),
+  resetAdblockStats: () =>
+    request<AdblockStatusResponse>("/api/adblock/reset-stats", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getRouteAScript: () =>
+    request<{ script: string; sha256: string; verified: boolean }>("/api/adblock/route-a-script"),
+
+  // Phase 0 Diagnostics
+  probePipeline: (channel: string) =>
+    request<PipelineProbeResult>(`/api/diagnostics/probe/${encodeURIComponent(channel)}`),
+};

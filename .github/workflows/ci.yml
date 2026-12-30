@@ -1,0 +1,45 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  frontend:
+    name: Frontend (TypeScript, Vitest & Vite Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  rust-core:
+    name: Rust Core & Desktop Shell Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux WebKitGTK deps for Tauri check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev
+      - name: Verify bundled rules SHA-256 integrity
+        run: |
+          EXPECTED=$(cat rules/adblock-manifest.sha256 | awk '{print $1}')
+          ACTUAL=$(sha256sum rules/adblock-manifest.json | awk '{print $1}')
+          test "$EXPECTED" = "$ACTUAL"
+      - name: Build minimal frontend dist for Tauri embed check
+        run: mkdir -p dist && echo "<html></html>" > dist/index.html
+      - run: cargo test --workspace
+      - run: cargo check --workspace

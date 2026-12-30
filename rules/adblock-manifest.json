@@ -1,0 +1,104 @@
+{
+  "schema_version": 1,
+  "version": "2026.12.30.1",
+  "updated_at": "2026-12-30T21:15:00Z",
+  "default_strategy": "auto_failover",
+  "gql": {
+    "endpoint": "https://gql.twitch.tv/gql",
+    "usher_base": "https://usher.ttvnw.net/api/channel/hls",
+    "client_id": "kimne78kx3ncx6brgo4mv6wki5h1ko",
+    "player_version": "1.28.0",
+    "supported_codecs": "av1,h265,h264",
+    "primary_profiles": [
+      {
+        "name": "embed_web",
+        "platform": "web",
+        "player_type": "embed",
+        "client_id": null
+      },
+      {
+        "name": "popout_web",
+        "platform": "web",
+        "player_type": "popout",
+        "client_id": null
+      },
+      {
+        "name": "ios_clean",
+        "platform": "ios",
+        "player_type": "site",
+        "client_id": null
+      },
+      {
+        "name": "android_clean",
+        "platform": "android",
+        "player_type": "site",
+        "client_id": null
+      },
+      {
+        "name": "site_default",
+        "platform": "web",
+        "player_type": "site",
+        "client_id": null
+      }
+    ],
+    "backup_profiles": [
+      {
+        "name": "embed_backup",
+        "platform": "web",
+        "player_type": "embed",
+        "client_id": null
+      },
+      {
+        "name": "ios_backup",
+        "platform": "ios",
+        "player_type": "site",
+        "client_id": null
+      },
+      {
+        "name": "frontpage_backup",
+        "platform": "web",
+        "player_type": "frontpage",
+        "client_id": null
+      }
+    ]
+  },
+  "ad_detection": {
+    "daterange_classes": [
+      "twitch-stitched-ad",
+      "twitch-ad-quartz"
+    ],
+    "daterange_markers": [
+      "X-TV-TWITCH-AD-",
+      "STITCHED-AD",
+      "MIDROLL",
+      "PREROLL",
+      "AMAZON"
+    ],
+    "extinf_markers": [
+      "Amazon",
+      "stitched",
+      "twitch-ad",
+      "midroll",
+      "preroll",
+      "commercial"
+    ],
+    "segment_url_markers": [
+      "stitched",
+      "/ad/",
+      "amazon-adsystem",
+      "doubleclick"
+    ]
+  },
+  "external_proxies": [
+    {
+      "name": "Self-Hosted Clean Proxy (Example)",
+      "url_template": "http://127.0.0.1:8787/playlist/{channel}.m3u8",
+      "enabled": false,
+      "priority": 100
+    }
+  ],
+  "route_a_script": {
+    "url": "https://raw.githubusercontent.com/wickford/bentostream/main/rules/scripts/vaft-route-a.js",
+    "sha256": "dfb1b5872648439f45ebfa92b0d57692f80fd41fb0cccdccb529f4d0b4f92b82"
+  }
+}
