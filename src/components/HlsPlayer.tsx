@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { getHlsMasterUrl } from "../api/client";
+import { BentoSelect } from "./BentoSelect";
 
 interface QualityLevel {
   index: number;
@@ -62,6 +63,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const [activeCodec, setActiveCodec] = useState<string>("");
   const [activeRes, setActiveRes] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
 
   // Sync mute state when switching multi-view focus
   useEffect(() => {
@@ -284,7 +286,9 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   return (
     <div
       ref={containerRef}
-      className={`hls-player-card ${isFocused ? "focused" : ""} ${paused ? "controls-visible" : ""}`}
+      className={`hls-player-card ${isFocused ? "focused" : ""} ${
+        paused || qualityMenuOpen ? "controls-visible" : ""
+      }`}
       onClick={onFocus}
     >
       <video
@@ -395,19 +399,22 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
         </div>
 
         <div className="player-ctrl-group">
-          <select
-            className="quality-select"
-            value={currentLevel}
-            onChange={(e) => handleQualityChange(Number(e.target.value))}
-            aria-label="Stream quality"
-          >
-            <option value={-1}>Auto ({activeRes || "HLS"})</option>
-            {levels.map((lvl) => (
-              <option key={lvl.index} value={lvl.index}>
-                {lvl.label}
-              </option>
-            ))}
-          </select>
+          <BentoSelect
+            variant="player"
+            direction="up"
+            align="right"
+            ariaLabel="Stream quality"
+            value={String(currentLevel)}
+            onChange={(val) => handleQualityChange(Number(val))}
+            onOpenChange={setQualityMenuOpen}
+            options={[
+              { value: "-1", label: `Auto (${activeRes || "HLS"})` },
+              ...levels.map((lvl) => ({
+                value: String(lvl.index),
+                label: lvl.label,
+              })),
+            ]}
+          />
 
           <button
             className={`player-btn ${audioOnly ? "active" : ""}`}

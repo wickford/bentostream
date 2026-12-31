@@ -1,4 +1,6 @@
 :root {
+  color-scheme: dark;
+
   /* Warm Obsidian Lacquer Surface Hierarchy */
   --bg-canvas: #0d0f11;
   --bg-rail: #121519;

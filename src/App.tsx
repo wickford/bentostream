@@ -11,6 +11,7 @@ import {
 import { api } from "./api/client";
 import { AdblockModal } from "./components/AdblockModal";
 import { AuthModal } from "./components/AuthModal";
+import { BentoSelect } from "./components/BentoSelect";
 import { ChatPanel } from "./components/ChatPanel";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { DiscoverView } from "./components/DiscoverView";
@@ -26,7 +27,7 @@ import type {
   HealthResponse,
   PublicAuthSession,
 } from "./types";
-import { formatUptime, formatViewers, strategyLabel } from "./utils/format";
+import { folderColorHex, formatUptime, formatViewers, strategyLabel } from "./utils/format";
 
 const EMPTY_FOLDERS: FolderStore = {
   version: 1,
@@ -551,19 +552,25 @@ export const App: React.FC = () => {
                   </div>
 
                   <div className="stream-info-right">
-                    <select
-                      className="folder-assign-select"
+                    <BentoSelect
+                      direction="up"
+                      align="right"
+                      ariaLabel="Assign streamer to Bento folder"
                       value={focusedFolderId}
-                      onChange={(e) => handleMoveChannel(focusedChannel, e.target.value || null)}
-                      aria-label="Assign streamer to Bento folder"
-                    >
-                      <option value="">Folder: Unfiled</option>
-                      {folderStore.folders.map((f) => (
-                        <option key={f.id} value={f.id}>
-                          Folder: {f.name}
-                        </option>
-                      ))}
-                    </select>
+                      onChange={(val) => handleMoveChannel(focusedChannel, val || null)}
+                      options={[
+                        {
+                          value: "",
+                          label: "Folder: Unfiled",
+                          dotColor: "var(--accent-slate)",
+                        },
+                        ...folderStore.folders.map((f) => ({
+                          value: f.id,
+                          label: `Folder: ${f.name}`,
+                          dotColor: folderColorHex(f.color),
+                        })),
+                      ]}
+                    />
                     <button
                       className="pill-btn"
                       onClick={() => setChatVisible((v) => !v)}

@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { LayoutGrid, Play, Plus, RefreshCw, Search } from "lucide-react";
 import type { ChannelStatus, Folder } from "../types";
-import { formatViewers } from "../utils/format";
+import { folderColorHex, formatViewers } from "../utils/format";
+import { BentoSelect } from "./BentoSelect";
 
 interface DiscoverViewProps {
   streams: ChannelStatus[];
@@ -111,19 +112,23 @@ export const DiscoverView: React.FC<DiscoverViewProps> = ({
           }}
         >
           <span>Quick-add target folder:</span>
-          <select
-            className="folder-assign-select"
+          <BentoSelect
+            ariaLabel="Target folder for quick add"
             value={targetFolder}
-            onChange={(e) => setTargetFolder(e.target.value)}
-            aria-label="Target folder for quick add"
-          >
-            {folders.map((f) => (
-              <option key={f.id} value={f.id}>
-                {f.name}
-              </option>
-            ))}
-            <option value="">Unfiled</option>
-          </select>
+            onChange={setTargetFolder}
+            options={[
+              ...folders.map((f) => ({
+                value: f.id,
+                label: f.name,
+                dotColor: folderColorHex(f.color),
+              })),
+              {
+                value: "",
+                label: "Unfiled",
+                dotColor: "var(--accent-slate)",
+              },
+            ]}
+          />
         </div>
       )}
 

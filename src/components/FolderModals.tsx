@@ -1,7 +1,8 @@
 import React, { useState } from "react";
 import { Download, FolderPlus, Plus, Upload, X } from "lucide-react";
 import type { Folder, FolderStore } from "../types";
-import { FOLDER_COLORS } from "../utils/format";
+import { FOLDER_COLORS, folderColorHex } from "../utils/format";
+import { BentoSelect } from "./BentoSelect";
 
 interface FolderEditModalProps {
   folder: Folder | null; // null = create mode
@@ -162,19 +163,26 @@ export const AddChannelModal: React.FC<AddChannelModalProps> = ({
             <label className="form-label" htmlFor="add-channel-folder">
               Bento Folder
             </label>
-            <select
+            <BentoSelect
               id="add-channel-folder"
-              className="select-input"
+              variant="field"
+              direction="up"
+              ariaLabel="Bento Folder"
               value={folderId}
-              onChange={(e) => setFolderId(e.target.value)}
-            >
-              <option value="">Unfiled</option>
-              {folders.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.name}
-                </option>
-              ))}
-            </select>
+              onChange={setFolderId}
+              options={[
+                {
+                  value: "",
+                  label: "Unfiled",
+                  dotColor: "var(--accent-slate)",
+                },
+                ...folders.map((f) => ({
+                  value: f.id,
+                  label: f.name,
+                  dotColor: folderColorHex(f.color),
+                })),
+              ]}
+            />
           </div>
         </div>
 
