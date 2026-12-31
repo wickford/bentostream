@@ -85,8 +85,10 @@
   font-weight: 600;
   color: var(--accent-matcha);
   background: var(--accent-matcha-soft);
-  padding: 2px 6px;
+  padding: 2px 7px;
   border-radius: 99px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .icon-btn {
@@ -1575,6 +1577,112 @@
 
 .spin {
   animation: spin 0.9s linear infinite;
+}
+
+body.bento-dragging,
+body.bento-dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+.channel-row.dragging-source {
+  opacity: 0.35;
+}
+
+.drag-ghost-pill {
+  position: fixed;
+  z-index: 300;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 11px 6px 8px;
+  border-radius: 99px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--accent-vermilion);
+  box-shadow: var(--shadow-popover);
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.drag-ghost-avatar {
+  width: 20px;
+  height: 20px;
+  border-radius: 99px;
+  object-fit: cover;
+}
+
+.drag-ghost-avatar-fallback {
+  width: 20px;
+  height: 20px;
+  border-radius: 99px;
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: 10px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-transform: uppercase;
+}
+
+.drag-ghost-target {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-matcha);
+  background: var(--accent-matcha-soft);
+  padding: 1px 6px;
+  border-radius: 99px;
+}
+
+.folder-context-menu {
+  position: fixed;
+  z-index: 250;
+  min-width: 190px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: var(--radius-md);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.folder-context-title {
+  padding: 4px 8px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-context-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+  transition: background var(--ease-fast);
+}
+
+.folder-context-item:hover {
+  background: var(--bg-hover);
+}
+
+.folder-context-item.current {
+  color: var(--ink-secondary);
 }
 
 @media (max-width: 1120px) {

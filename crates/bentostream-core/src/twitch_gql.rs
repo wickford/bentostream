@@ -162,73 +162,72 @@ impl TwitchGqlClient {
         Ok(results)
     }
 
-    /// Batches channel lookups in chunks of 25 using aliased GraphQL queries
-    /// so refreshing a large sidebar takes only 1-2 round trips.
+    /// Batches channel lookups in chunks of 50 using Twitch's native `users(logins: ...)`
+    /// query so even large synced follow lists (100+ streamers) load avatars & live status cleanly.
     pub async fn fetch_channels_status(
         &self,
         manifest: &AdblockManifest,
         logins: &[String],
     ) -> Result<Vec<ChannelStatus>> {
         let mut results = Vec::new();
-        for chunk in logins.chunks(25) {
-            let mut fields = String::new();
-            let mut vars = serde_json::Map::new();
-            let mut var_defs = Vec::new();
+        for chunk in logins.chunks(50) {
+            let cleaned: Vec<String> = chunk
+                .iter()
+                .map(|l| l.trim().to_lowercase())
+                .filter(|l| !l.is_empty())
+                .collect();
+            if cleaned.is_empty() {
+                continue;
+            }
 
-            for (i, login) in chunk.iter().enumerate() {
-                let clean = login.trim().to_lowercase();
-                if clean.is_empty() {
-                    continue;
-                }
-                var_defs.push(format!("$u{}: String!", i));
-                vars.insert(format!("u{}", i), Value::String(clean));
-                fields.push_str(&format!(
-                    r#"u{i}: user(login: $u{i}) {{
+            let body = json!({
+                "query": r#"query($logins: [String!]) {
+                    users(logins: $logins) {
                         id
                         login
                         displayName
                         description
                         profileImageURL(width: 70)
-                        stream {{
+                        stream {
                             id
                             title
                             viewersCount
                             createdAt
                             previewImageURL(width: 440, height: 248)
-                            game {{ displayName name }}
-                        }}
-                    }}
-                    "#,
-                    i = i
-                ));
-            }
+                            game { displayName name }
+                        }
+                    }
+                }"#,
+                "variables": { "logins": cleaned }
+            });
 
-            if var_defs.is_empty() {
-                continue;
-            }
-
-            let query = format!("query({}) {{ {} }}", var_defs.join(", "), fields);
-            let body = json!({ "query": query, "variables": vars });
             let data = self
                 .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body)
                 .await?;
 
-            if let Some(obj) = data.get("data").and_then(|d| d.as_object()) {
-                for (idx, orig_login) in chunk.iter().enumerate() {
-                    let key = format!("u{}", idx);
-                    if let Some(u) = obj.get(&key).filter(|v| !v.is_null()) {
-                        results.push(parse_user_node(u));
-                    } else {
-                        results.push(ChannelStatus {
-                            id: String::new(),
-                            login: orig_login.to_lowercase(),
-                            display_name: orig_login.clone(),
-                            profile_image_url: None,
-                            description: None,
-                            is_live: false,
-                            stream: None,
-                        });
+            let mut by_login = std::collections::HashMap::<String, ChannelStatus>::new();
+            if let Some(users) = data.pointer("/data/users").and_then(|v| v.as_array()) {
+                for u in users.iter().filter(|v| !v.is_null()) {
+                    let parsed = parse_user_node(u);
+                    if !parsed.login.is_empty() {
+                        by_login.insert(parsed.login.clone(), parsed);
                     }
+                }
+            }
+
+            for login in cleaned {
+                if let Some(found) = by_login.remove(&login) {
+                    results.push(found);
+                } else {
+                    results.push(ChannelStatus {
+                        id: String::new(),
+                        login: login.clone(),
+                        display_name: login,
+                        profile_image_url: None,
+                        description: None,
+                        is_live: false,
+                        stream: None,
+                    });
                 }
             }
         }

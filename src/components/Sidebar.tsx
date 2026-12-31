@@ -1,12 +1,15 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Check,
   ChevronDown,
   ChevronRight,
   Compass,
   Eye,
   EyeOff,
+  FolderInput,
   FolderPlus,
+  GripVertical,
   LayoutGrid,
   PanelLeftClose,
   PanelLeftOpen,
@@ -58,6 +61,27 @@ interface SidebarProps {
   onOpenDiagnosticsModal: () => void;
 }
 
+interface PointerDragState {
+  login: string;
+  displayName: string;
+  avatarUrl: string | null;
+  sourceFolderId: string | null;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  active: boolean;
+}
+
+interface MoveMenuState {
+  login: string;
+  sourceFolderId: string | null;
+  x: number;
+  y: number;
+}
+
+const DRAG_THRESHOLD_PX = 6;
+
 export const Sidebar: React.FC<SidebarProps> = ({
   collapsed,
   onToggleCollapse,
@@ -87,7 +111,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenDiagnosticsModal,
 }) => {
   const [filterText, setFilterText] = useState("");
+  const [dragState, setDragState] = useState<PointerDragState | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
+  const [moveMenu, setMoveMenu] = useState<MoveMenuState | null>(null);
+
+  const folderScrollRef = useRef<HTMLDivElement | null>(null);
+  const dragStateRef = useRef<PointerDragState | null>(null);
+  const dragOverRef = useRef<string | null>(null);
+  const suppressClickUntilRef = useRef<number>(0);
+
+  dragStateRef.current = dragState;
+  dragOverRef.current = dragOverTarget;
 
   const allTrackedLogins = useMemo(() => {
     const set = new Set<string>();
@@ -101,6 +135,160 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const totalLive = useMemo(() => {
     return allTrackedLogins.filter((l) => channelMap[l]?.is_live).length;
   }, [allTrackedLogins, channelMap]);
+
+  // Close quick-move menu on outside click or Escape
+  useEffect(() => {
+    if (!moveMenu) return;
+    const handleOutside = () => setMoveMenu(null);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setMoveMenu(null);
+    };
+    window.addEventListener("pointerdown", handleOutside);
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      window.removeEventListener("pointerdown", handleOutside);
+      window.removeEventListener("keydown", handleKey);
+    };
+  }, [moveMenu]);
+
+  // Pointer-event drag-and-drop (immune to Windows WebView2 native DnD interception)
+  useEffect(() => {
+    if (!dragState) return;
+
+    const findDropTarget = (clientX: number, clientY: number): string | null => {
+      const el = document.elementFromPoint(clientX, clientY);
+      const dropZone = el?.closest?.("[data-drop-folder-id]") as HTMLElement | null;
+      return dropZone?.dataset.dropFolderId ?? null;
+    };
+
+    let autoScrollRaf: number | null = null;
+    const tickAutoScroll = () => {
+      const cur = dragStateRef.current;
+      const scroller = folderScrollRef.current;
+      if (cur?.active && scroller) {
+        const rect = scroller.getBoundingClientRect();
+        const edge = 44;
+        if (cur.y < rect.top + edge) {
+          scroller.scrollTop -= 9;
+        } else if (cur.y > rect.bottom - edge) {
+          scroller.scrollTop += 9;
+        }
+        autoScrollRaf = window.requestAnimationFrame(tickAutoScroll);
+      }
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const cur = dragStateRef.current;
+      if (!cur) return;
+
+      const dx = e.clientX - cur.startX;
+      const dy = e.clientY - cur.startY;
+      const isNowActive = cur.active || Math.hypot(dx, dy) >= DRAG_THRESHOLD_PX;
+
+      if (isNowActive && !cur.active) {
+        document.body.classList.add("bento-dragging");
+        autoScrollRaf = window.requestAnimationFrame(tickAutoScroll);
+      }
+
+      const next: PointerDragState = {
+        ...cur,
+        x: e.clientX,
+        y: e.clientY,
+        active: isNowActive,
+      };
+      dragStateRef.current = next;
+      setDragState(next);
+
+      if (isNowActive) {
+        const target = findDropTarget(e.clientX, e.clientY);
+        if (target !== dragOverRef.current) {
+          dragOverRef.current = target;
+          setDragOverTarget(target);
+        }
+      }
+    };
+
+    const finishDrag = (commitDrop: boolean, clientX: number, clientY: number) => {
+      if (autoScrollRaf !== null) {
+        window.cancelAnimationFrame(autoScrollRaf);
+        autoScrollRaf = null;
+      }
+      document.body.classList.remove("bento-dragging");
+
+      const cur = dragStateRef.current;
+      if (cur?.active) {
+        suppressClickUntilRef.current = Date.now() + 250;
+        if (commitDrop) {
+          const rawTarget = findDropTarget(clientX, clientY) ?? dragOverRef.current;
+          if (rawTarget) {
+            const targetFolderId = rawTarget === "__unfiled" ? null : rawTarget;
+            if (targetFolderId !== cur.sourceFolderId) {
+              onMoveChannel(cur.login, targetFolderId);
+            }
+          }
+        }
+      }
+
+      dragStateRef.current = null;
+      dragOverRef.current = null;
+      setDragState(null);
+      setDragOverTarget(null);
+    };
+
+    const handlePointerUp = (e: PointerEvent) => finishDrag(true, e.clientX, e.clientY);
+    const handlePointerCancel = (e: PointerEvent) => finishDrag(false, e.clientX, e.clientY);
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", handlePointerUp);
+    window.addEventListener("pointercancel", handlePointerCancel);
+    return () => {
+      if (autoScrollRaf !== null) window.cancelAnimationFrame(autoScrollRaf);
+      document.body.classList.remove("bento-dragging");
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", handlePointerUp);
+      window.removeEventListener("pointercancel", handlePointerCancel);
+    };
+  }, [Boolean(dragState), onMoveChannel]);
+
+  const startChannelPointerDrag = (
+    e: React.PointerEvent,
+    login: string,
+    sourceFolderId: string | null
+  ) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement).closest("button")) return;
+    const info = channelMap[login];
+    setMoveMenu(null);
+    setDragState({
+      login,
+      displayName: info?.display_name ?? login,
+      avatarUrl: info?.profile_image_url ?? null,
+      sourceFolderId,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      active: false,
+    });
+  };
+
+  const openMoveMenuAt = (
+    login: string,
+    sourceFolderId: string | null,
+    clientX: number,
+    clientY: number
+  ) => {
+    const menuWidth = 200;
+    const menuHeight = Math.min(280, (folderStore.folders.length + 2) * 34 + 28);
+    const clampedX = Math.min(clientX, window.innerWidth - menuWidth - 10);
+    const clampedY = Math.min(clientY, window.innerHeight - menuHeight - 10);
+    setMoveMenu({
+      login,
+      sourceFolderId,
+      x: Math.max(8, clampedX),
+      y: Math.max(8, clampedY),
+    });
+  };
 
   const sortChannels = (logins: string[]) => {
     const q = filterText.trim().toLowerCase();
@@ -122,20 +310,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         if (liveDiff !== 0) return liveDiff;
         return (ib?.stream?.viewers_count ?? 0) - (ia?.stream?.viewers_count ?? 0);
       });
-  };
-
-  const handleDragStart = (e: React.DragEvent, login: string) => {
-    e.dataTransfer.setData("text/plain", login);
-    e.dataTransfer.effectAllowed = "move";
-  };
-
-  const handleDropOnTarget = (e: React.DragEvent, targetFolderId: string | null) => {
-    e.preventDefault();
-    setDragOverTarget(null);
-    const login = e.dataTransfer.getData("text/plain");
-    if (login) {
-      onMoveChannel(login, targetFolderId);
-    }
   };
 
   if (collapsed) {
@@ -174,6 +348,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     className="avatar-img live"
                     src={info.profile_image_url}
                     alt={info.display_name}
+                    draggable={false}
                   />
                 ) : (
                   <span className="avatar-fallback">{login[0]}</span>
@@ -195,23 +370,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   }
 
-  const renderChannelRow = (login: string) => {
+  const renderChannelRow = (login: string, sourceFolderId: string | null) => {
     const info = channelMap[login];
     const isLive = Boolean(info?.is_live);
     const isFocused = focusedChannel === login && !showingDiscover;
     const inMulti = activeChannels.includes(login);
+    const isDraggingThis = Boolean(dragState?.active && dragState.login === login);
 
     return (
       <div
         key={login}
-        className={`channel-row ${isFocused ? "active" : ""} ${!isLive ? "offline" : ""}`}
-        draggable
-        onDragStart={(e) => handleDragStart(e, login)}
-        onClick={() => onSelectChannel(login)}
+        className={`channel-row ${isFocused ? "active" : ""} ${!isLive ? "offline" : ""} ${
+          isDraggingThis ? "dragging-source" : ""
+        }`}
+        onPointerDown={(e) => startChannelPointerDrag(e, login, sourceFolderId)}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          openMoveMenuAt(login, sourceFolderId, e.clientX, e.clientY);
+        }}
+        onClick={() => {
+          if (Date.now() < suppressClickUntilRef.current) return;
+          onSelectChannel(login);
+        }}
         title={
           isLive && info?.stream
-            ? `${info.display_name} • ${info.stream.game_name}\n${info.stream.title}`
-            : `${info?.display_name ?? login} (Offline) — drag to organize`
+            ? `${info.display_name} • ${info.stream.game_name}\n${info.stream.title}\n(Drag or right-click to move to folder)`
+            : `${info?.display_name ?? login} (Offline) — drag or right-click to move to folder`
         }
       >
         <div className="avatar-wrap">
@@ -220,6 +404,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
               className={`avatar-img ${isLive ? "live" : ""}`}
               src={info.profile_image_url}
               alt={info.display_name}
+              draggable={false}
             />
           ) : (
             <span className="avatar-fallback">{login[0]}</span>
@@ -240,6 +425,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
 
         <div className="channel-hover-actions" onClick={(e) => e.stopPropagation()}>
+          <button
+            className="icon-btn"
+            style={{ width: 22, height: 22 }}
+            onClick={(e) => {
+              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              openMoveMenuAt(login, sourceFolderId, rect.right + 4, rect.top);
+            }}
+            title="Move to folder"
+          >
+            <FolderInput size={12} />
+          </button>
           {isLive && (
             <button
               className={`icon-btn ${inMulti ? "active" : ""}`}
@@ -268,11 +464,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
     (adblockStatus?.stats.ad_segments_stripped ?? 0) +
     (adblockStatus?.stats.backup_swaps ?? 0);
 
+  const dragTargetName = useMemo(() => {
+    if (!dragOverTarget) return null;
+    if (dragOverTarget === "__unfiled") return "Unfiled";
+    return folderStore.folders.find((f) => f.id === dragOverTarget)?.name ?? null;
+  }, [dragOverTarget, folderStore.folders]);
+
   return (
     <aside className="sidebar" aria-label="BentoStream folder sidebar">
       <div className="sidebar-header">
         <div className="brand-lockup">
-          <img className="brand-mark" src="/favicon.png" alt="BentoStream" />
+          <img className="brand-mark" src="/favicon.png" alt="BentoStream" draggable={false} />
           <span className="brand-title">BentoStream</span>
           <span className="brand-badge">{totalLive} live</span>
         </div>
@@ -344,20 +546,15 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      <div className="folder-scroll">
+      <div ref={folderScrollRef} className="folder-scroll">
         {folderStore.folders.map((folder) => {
           const visible = sortChannels(folder.channels);
           const liveInFolder = folder.channels.filter((l) => channelMap[l]?.is_live).length;
           return (
             <div
               key={folder.id}
+              data-drop-folder-id={folder.id}
               className={`folder-group ${dragOverTarget === folder.id ? "drag-over" : ""}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDragOverTarget(folder.id);
-              }}
-              onDragLeave={() => setDragOverTarget(null)}
-              onDrop={(e) => handleDropOnTarget(e, folder.id)}
             >
               <div
                 className="folder-header"
@@ -411,7 +608,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         : "No matching live channels"}
                     </div>
                   ) : (
-                    visible.map(renderChannelRow)
+                    visible.map((login) => renderChannelRow(login, folder.id))
                   )}
                 </div>
               )}
@@ -421,13 +618,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Unfiled drop zone */}
         <div
+          data-drop-folder-id="__unfiled"
           className={`folder-group ${dragOverTarget === "__unfiled" ? "drag-over" : ""}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            setDragOverTarget("__unfiled");
-          }}
-          onDragLeave={() => setDragOverTarget(null)}
-          onDrop={(e) => handleDropOnTarget(e, null)}
         >
           <div className="folder-header" style={{ cursor: "default" }}>
             <span className="folder-dot" style={{ backgroundColor: "var(--accent-slate)" }} />
@@ -440,7 +632,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             {unfiledVisible.length === 0 ? (
               <div className="folder-empty">Drop here to unfile</div>
             ) : (
-              unfiledVisible.map(renderChannelRow)
+              unfiledVisible.map((login) => renderChannelRow(login, null))
             )}
           </div>
         </div>
@@ -502,6 +694,71 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Floating drag pill following pointer */}
+      {dragState?.active && (
+        <div
+          className="drag-ghost-pill"
+          style={{ left: dragState.x + 14, top: dragState.y + 12 }}
+        >
+          <GripVertical size={13} color="var(--ink-muted)" />
+          {dragState.avatarUrl ? (
+            <img className="drag-ghost-avatar" src={dragState.avatarUrl} alt="" />
+          ) : (
+            <span className="drag-ghost-avatar-fallback">{dragState.login[0]}</span>
+          )}
+          <span className="drag-ghost-name">{dragState.displayName}</span>
+          {dragTargetName && (
+            <span className="drag-ghost-target">→ {dragTargetName}</span>
+          )}
+        </div>
+      )}
+
+      {/* Quick Move-to-Folder popover (hover button or right-click) */}
+      {moveMenu && (
+        <div
+          className="folder-context-menu"
+          style={{ left: moveMenu.x, top: moveMenu.y }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <div className="folder-context-title">
+            Move {channelMap[moveMenu.login]?.display_name ?? moveMenu.login}
+          </div>
+          {folderStore.folders.map((folder) => {
+            const isCurrent = moveMenu.sourceFolderId === folder.id;
+            return (
+              <button
+                key={folder.id}
+                className={`folder-context-item ${isCurrent ? "current" : ""}`}
+                onClick={() => {
+                  if (!isCurrent) onMoveChannel(moveMenu.login, folder.id);
+                  setMoveMenu(null);
+                }}
+              >
+                <span
+                  className="folder-dot"
+                  style={{ backgroundColor: folderColorHex(folder.color) }}
+                />
+                <span style={{ flex: 1, textAlign: "left" }}>{folder.name}</span>
+                {isCurrent && <Check size={13} color="var(--accent-matcha)" />}
+              </button>
+            );
+          })}
+          <button
+            className={`folder-context-item ${moveMenu.sourceFolderId === null ? "current" : ""}`}
+            onClick={() => {
+              if (moveMenu.sourceFolderId !== null) onMoveChannel(moveMenu.login, null);
+              setMoveMenu(null);
+            }}
+          >
+            <span className="folder-dot" style={{ backgroundColor: "var(--accent-slate)" }} />
+            <span style={{ flex: 1, textAlign: "left" }}>Unfiled</span>
+            {moveMenu.sourceFolderId === null && (
+              <Check size={13} color="var(--accent-matcha)" />
+            )}
+          </button>
+        </div>
+      )}
     </aside>
   );
 };
