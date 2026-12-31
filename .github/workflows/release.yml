@@ -1,4 +1,4 @@
-name: Build & Release Windows .exe
+name: Build & Release (Windows & Linux)
 
 on:
   workflow_dispatch:

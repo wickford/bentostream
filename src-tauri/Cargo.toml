@@ -3,7 +3,7 @@ name = "bentostream"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "BentoStream desktop application shell built with Tauri 2 and WebView2."
+description = "BentoStream — Dedicated desktop app for Twitch with built-in ad blocking and streamer folder organization."
 
 [lib]
 name = "bentostream_lib"

@@ -1,101 +1,120 @@
 # BentoStream
 
-**BentoStream** is a lightweight, zero-setup desktop Twitch client built with **Tauri 2 (Rust + WebView2)** and **React + HLS.js**, designed around three core goals:
+**A dedicated desktop app for Twitch with a built-in ad blocker and streamer organization tools.**
 
-1. **Rock-solid Bento Streamer Folders** — Organize streamers into collapsible, color-tagged folders with drag-and-drop, live viewer counts, offline toggles, and atomic local JSON storage in `%APPDATA%\BentoStream\folders.json` (never wiped by browser cookie clears, with direct import support for `twitch-folders` JSON exports).
-2. **Decoupled, Hot-Updatable Ad-Free HLS Layer** — Instead of hardcoding ad-blocking rules inside a compiled `.exe` or bundling a heavy Python/Streamlink runtime, BentoStream ships a native Rust Twitch GQL + Usher HLS fetcher and a local `127.0.0.1` `.m3u8` rewriting proxy driven by a SHA-256-verified remote rules manifest ([`rules/adblock-manifest.json`](rules/adblock-manifest.json)).
-3. **Zero-Friction Viewing & Native Chat** — Watch any live stream immediately (single view or up to **4-stream Bento multi-view**) with **zero login required**, plus native WebSocket IRC chat featuring built-in **7TV, BetterTTV, and FrankerFaceZ** emotes and optional **Twitch OAuth 2.0 Device Code Flow (RFC 8628)** to sync your followed channels and send chat without hitting Twitch's embedded-browser login integrity wall.
+BentoStream replaces cluttered browser tabs and flaky extensions with a single, lightweight desktop application for **Windows** and **Linux**. Open the app, organize your favorite streamers into folders, and watch streams ad-free with built-in **7TV, BetterTTV, and FrankerFaceZ** emotes—no extensions or complex setup required.
 
 ---
 
-## Architecture Overview (Route B Core + Route A Spike Lab)
+## What It Does
 
-BentoStream follows the **Route B Native/Hybrid Client** architecture while keeping a built-in **Phase 0 Feasibility Lab** (including an optional **Route A WebView2 login-integrity spike launcher**):
-
-```
-┌─────────────────────────────────────────────────────────────────────────┐
-│ Tauri 2 Desktop Shell (Windows WebView2 / Linux WebKitGTK)              │
-│  ├── React + TypeScript UI (Sidebar Folders · Bento Grid · Chat · Lab)  │
-│  ├── Custom HLS.js Video Player (1080p60 / HEVC / AV1 · Low Latency)    │
-│  └── Native Twitch WebSocket IRC Chat (Anonymous + OAuth · 7TV/BTTV/FFZ)│
-└───────────────────────────────┬─────────────────────────────────────────┘
-                                │ localhost HTTP + IPC
-┌───────────────────────────────▼─────────────────────────────────────────┐
-│ bentostream-core (Shared Rust Crate — Zero Python / Zero Streamlink)    │
-│  ├── Local 127.0.0.1 Axum HLS Proxy & API                               │
-│  ├── Native Twitch GQL + Usher HLS Fetcher                              │
-│  ├── Decoupled Ad-Block Strategy Engine                                 │
-│  │    ├── Auto Failover (Clean Token Profiles + Backup Swap + Strip)    │
-│  │    ├── Local HLS Stitched-Ad Stripper (EXT-X-DATERANGE / EXTINF)     │
-│  │    ├── External Proxy Relay Support (ttv.lol-style URL templates)    │
-│  │    └── Remote Manifest Hot-Updater + SHA-256 Verification & Cache    │
-│  ├── Atomic Local Persistence (folders.json · settings.json · auth.json)│
-│  ├── RFC 8628 Twitch OAuth Device Code Flow & Helix Follows Sync        │
-│  └── Cached 7TV / BetterTTV / FrankerFaceZ Emote Aggregator             │
-└─────────────────────────────────────────────────────────────────────────┘
-```
-
-### Workspace Layout
-
-- [`crates/bentostream-core/`](crates/bentostream-core/) — Pure Rust core crate (storage, Twitch GQL/OAuth, decoupled ad-block engine, HLS M3U8 rewriter, emote aggregator, local `127.0.0.1` proxy).
-- [`crates/bentostream-server/`](crates/bentostream-server/) — Standalone local HTTP server binary for browser-based development, testing, or headless operation.
-- [`src-tauri/`](src-tauri/) — Tauri 2 desktop shell configured for a one-click `currentUser` Windows NSIS installer (`BentoStream_x.x.x_x64-setup.exe`, installs into `%LOCALAPPDATA%` with no admin rights required) plus a portable `bentostream.exe`.
-- [`rules/adblock-manifest.json`](rules/adblock-manifest.json) & [`rules/adblock-manifest.sha256`](rules/adblock-manifest.sha256) — Hot-updatable rules manifest & cryptographic digest decoupled from the compiled binary.
-- [`rules/scripts/vaft-route-a.js`](rules/scripts/vaft-route-a.js) — SHA-256-verified reference Route A hook script used by the optional WebView2 spike window.
-- [`src/`](src/) — React + TypeScript + Vanilla CSS frontend.
+- **Dedicated Twitch Desktop App** — Lightweight native app (no heavy browser overhead) with a clean dark interface, live directory, instant channel search, quality picker, low-latency playback, Theater mode, Picture-in-Picture, and Audio-Only mode.
+- **Built-In Ad Blocker** — Blocks and bypasses Twitch video ads automatically out of the box. Ad-block rules live separately from the app binary and update automatically, so fixes roll out without needing to reinstall the app.
+- **Streamer Folders & Organization** — Sort followed channels into collapsible, color-coded folders. Organize streamers via drag-and-drop, right-click **Move to folder**, or the quick-assign menu. Folders are saved locally on your computer so clearing browser cookies will never wipe them.
+- **Multi-Stream Bento View** — Watch up to **4 live streams side-by-side** in an automatic grid layout and click any stream to switch chat and audio focus.
+- **Built-In Chat & Third-Party Emotes** — Native live chat with **7TV, BetterTTV, and FrankerFaceZ** emotes built right in, plus a one-click toggle to Twitch's pop-out chat whenever you want it.
+- **Zero Login Required (Optional Twitch Sync)** — Watch live streams, discover channels, organize folders, and read chat immediately without signing in. Connect your Twitch account whenever you want to import your followed channels and send chat messages.
 
 ---
 
-## Building & Running
+## Download & Install
 
-### Option 1: Automated Windows `.exe` via GitHub Actions (Recommended)
+### Windows (`.exe`) & Linux (`.deb`)
 
-Push a version tag (e.g. `git tag v0.1.0 && git push --tags`) or trigger **Actions → Build & Release Windows .exe → Run workflow** to automatically build:
-- `BentoStream_0.1.0_x64-setup.exe` (zero-setup NSIS installer)
-- `bentostream.exe` (standalone Windows binary)
+1. Go to the [**Releases**](https://github.com/wickford/bentostream/releases) page (or open the latest completed run in [**Actions → Build & Release**](https://github.com/wickford/bentostream/actions) and scroll to **Artifacts**).
+2. Download the package for your OS:
+   - **Windows:** Download `bentostream-windows-x64` and run **`BentoStream_x.x.x_x64-setup.exe`** (installs for your user with no admin prompt required) or run **`bentostream.exe`** directly.
+     > *Note: Because this is an open-source unsigned executable, Windows SmartScreen may show a one-time prompt on first launch—click **More info → Run anyway**.*
+   - **Linux (Debian / Ubuntu):** Download `bentostream-linux-x64` and install the `.deb` package:
+     ```bash
+     sudo apt install ./BentoStream_*.deb
+     ```
 
-### Option 2: Run Locally in Browser / Server Mode (Linux, macOS, Windows)
+---
+
+## Getting Started
+
+### 1. Organize Your Streamers into Folders
+- Click **Folder** in the left sidebar to create a new color-coded folder (e.g., *Favorites*, *FPS*, *Cozy*).
+- Click **+** to add any Twitch username or channel URL, or browse **Discover** to add live streamers with one click.
+- **Move streamers between folders** by dragging and dropping them onto any folder, clicking the folder icon on hover, or right-clicking any streamer row.
+- Toggle the eye icon in the sidebar to hide or show offline streamers.
+- Click **Backup** in the bottom-left to export your folders to JSON or import an existing list (also compatible with exports from the `twitch-folders` browser extension).
+
+### 2. Watch & Multi-Stream
+- Click any streamer to start watching immediately.
+- Hover a live streamer in the sidebar (or in **Discover**) and click the **grid icon** to add them to a **2–4 stream Bento Multi-View**.
+- **Shortcuts:** Press `T` for Theater Mode, `C` to toggle Chat.
+
+### 3. Connect Your Twitch Account *(Optional — for Syncing Follows & Chatting)*
+BentoStream lets you sign in through your real browser so you never hit Twitch's *"Your browser is not currently supported"* login block:
+
+1. Open [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps) and click **+ Register Your Application**.
+2. Fill in:
+   - **Name:** `BentoStream` *(or any unique name)*
+   - **OAuth Redirect URLs:** `http://localhost` *(click Add)*
+   - **Category:** `Application Integration`
+   - **Client Type:** **Public** *(important — no client secret is needed)*
+3. Click **Create**, then **Manage**, and copy your **Client ID**.
+4. In BentoStream, click **Connect Twitch** (bottom-left), paste your **Client ID**, and click **Start Device Code Login**.
+5. Enter the code on `twitch.tv/activate` in your browser and authorize. Once connected, click **Sync Followed Channels** to pull all of your followed streamers into your sidebar and unlock sending chat messages.
+
+### 4. Built-In Ad Blocker Settings
+- Click **Ad Shield** in the bottom-left of the sidebar to view live ad-blocking stats, switch filtering modes (*Auto Failover*, *Local HLS Strip*, *GQL Clean Token*, *External Proxy*, or *Passthrough*), configure a custom proxy relay, or manually check for updated filter rules.
+- Your saved folders, settings, and login session are stored locally in:
+  - **Windows:** `%APPDATA%\BentoStream\`
+  - **Linux:** `~/.local/share/BentoStream/`
+
+---
+
+## Building from Source (Developers)
+
+**Prerequisites:** [Node.js 22+](https://nodejs.org/) and [Rust (stable)](https://rustup.rs/). On Linux, also install Tauri's WebKitGTK development libraries (`libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev`).
 
 ```bash
+# 1. Clone and install frontend dependencies
+git clone https://github.com/wickford/bentostream.git
+cd bentostream
 npm install
+
+# 2. Run the desktop app in development mode
+npm run tauri dev
+
+# 3. Build a native installer (.exe on Windows, .deb on Linux)
+npm run tauri build
+```
+
+You can also run the standalone local server without Tauri for browser-based development:
+
+```bash
 npm run build
 cargo run -p bentostream-server
 # Open http://127.0.0.1:14280
 ```
 
-### Option 3: Build Native Desktop App Locally (Tauri 2)
+### Project Layout
 
-```bash
-npm install
-npm run tauri dev      # Hot-reloading desktop dev window
-npm run tauri build    # Builds native installer (.exe on Windows, .deb/.AppImage on Linux)
-```
+| Path | Description |
+| --- | --- |
+| [`src/`](src/) | React + TypeScript desktop UI, HLS video player, folder sidebar, and live chat |
+| [`src-tauri/`](src-tauri/) | Tauri 2 desktop wrapper and Windows NSIS / Linux `.deb` installer config |
+| [`crates/bentostream-core/`](crates/bentostream-core/) | Shared Rust backend: local ad-filtering HLS proxy, Twitch GQL/OAuth client, emote aggregator, and local folder storage |
+| [`crates/bentostream-server/`](crates/bentostream-server/) | Standalone HTTP server binary for local browser development |
+| [`rules/`](rules/) | Hot-updatable ad-block manifest ([`adblock-manifest.json`](rules/adblock-manifest.json)) and SHA-256 checksum |
 
----
-
-## Updating Ad-Block Rules Without Releasing a New `.exe`
-
-1. Edit [`rules/adblock-manifest.json`](rules/adblock-manifest.json) (GQL client IDs, `primary_profiles` / `backup_profiles`, ad-detection markers, external proxy lists, or Route A script hash).
-2. Recompute the checksum:
-   ```bash
-   sha256sum rules/adblock-manifest.json | awk '{print $1}' > rules/adblock-manifest.sha256
-   ```
-3. Push to `main`. Running BentoStream clients fetch the updated manifest on startup (or via **Ad Shield → Check Now**), verify the SHA-256 digest, cache it atomically, and apply the new rules immediately.
-
----
-
-## Twitch OAuth Device Code Flow & Folder Migration
-
-- **Watch & Read Chat Instantly:** No login or API key is required to browse live Twitch streams, organize Bento folders, watch clean HLS streams, or read live chat with 7TV/BTTV/FFZ emotes.
-- **Sync Follows & Send Chat:** Register a free **Public** app at [dev.twitch.tv/console](https://dev.twitch.tv/console) (no client secret needed), paste the Client ID into **Connect Twitch**, and authorize via `twitch.tv/activate` in your system browser.
-- **Import from `twitch-folders`:** Open **Backup → Import Folders** and paste either a BentoStream backup JSON or a legacy `twitch-folders` map (`{ "FPS": ["shroud", "tarik"] }`).
-
----
-
-## Tests
+### Running Tests
 
 ```bash
 cargo test --workspace
 npm test
 npm run typecheck
 ```
+
+### Updating Ad-Block Rules
+Filter rules can be updated without shipping a new executable: edit [`rules/adblock-manifest.json`](rules/adblock-manifest.json), regenerate [`rules/adblock-manifest.sha256`](rules/adblock-manifest.sha256) (`sha256sum rules/adblock-manifest.json | awk '{print $1}' > rules/adblock-manifest.sha256`), and push to `main`.
+
+---
+
+## License
+
+MIT — see [`LICENSE`](LICENSE).
