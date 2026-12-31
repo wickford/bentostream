@@ -136,6 +136,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
     return allTrackedLogins.filter((l) => channelMap[l]?.is_live).length;
   }, [allTrackedLogins, channelMap]);
 
+  const dragTargetName = useMemo(() => {
+    if (!dragOverTarget) return null;
+    if (dragOverTarget === "__unfiled") return "Unfiled";
+    return folderStore.folders.find((f) => f.id === dragOverTarget)?.name ?? null;
+  }, [dragOverTarget, folderStore.folders]);
+
   // Close quick-move menu on outside click or Escape
   useEffect(() => {
     if (!moveMenu) return;
@@ -463,12 +469,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const blockedTotal =
     (adblockStatus?.stats.ad_segments_stripped ?? 0) +
     (adblockStatus?.stats.backup_swaps ?? 0);
-
-  const dragTargetName = useMemo(() => {
-    if (!dragOverTarget) return null;
-    if (dragOverTarget === "__unfiled") return "Unfiled";
-    return folderStore.folders.find((f) => f.id === dragOverTarget)?.name ?? null;
-  }, [dragOverTarget, folderStore.folders]);
 
   return (
     <aside className="sidebar" aria-label="BentoStream folder sidebar">
