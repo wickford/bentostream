@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Compass,
+  GripVertical,
   LayoutGrid,
   MessageSquare,
   PanelRightOpen,
@@ -27,6 +28,7 @@ import type {
   HealthResponse,
   PublicAuthSession,
 } from "./types";
+import { moveStreamByOffset, swapStreams } from "./utils/bentoOrder";
 import { folderColorHex, formatUptime, formatViewers, strategyLabel } from "./utils/format";
 
 const EMPTY_FOLDERS: FolderStore = {
@@ -228,6 +230,108 @@ export const App: React.FC = () => {
     showToast(`Added ${info?.display_name ?? norm} to Bento view`);
   };
 
+  const [streamDrag, setStreamDrag] = useState<{
+    channel: string;
+    startX: number;
+    startY: number;
+    x: number;
+    y: number;
+    active: boolean;
+  } | null>(null);
+  const [streamDropTarget, setStreamDropTarget] = useState<string | null>(null);
+  const streamDragRef = useRef(streamDrag);
+  const streamDropTargetRef = useRef(streamDropTarget);
+  const suppressTabClickUntilRef = useRef<number>(0);
+
+  streamDragRef.current = streamDrag;
+  streamDropTargetRef.current = streamDropTarget;
+
+  // Keep DOM order of <HlsPlayer> nodes stable so CSS Grid `order` reorders tiles
+  // visually without reparenting or interrupting active HLS <video> elements.
+  const stableDomChannels = useMemo(() => [...activeChannels].sort(), [activeChannels]);
+
+  const handleSwapStreams = useCallback((fromChannel: string, toChannel: string) => {
+    setActiveChannels((prev) => swapStreams(prev, fromChannel, toChannel));
+  }, []);
+
+  const handleMoveStreamSlot = useCallback((channel: string, delta: -1 | 1) => {
+    setActiveChannels((prev) => moveStreamByOffset(prev, channel, delta));
+  }, []);
+
+  const startStreamPointerDrag = useCallback((e: React.PointerEvent, channel: string) => {
+    if (e.button !== 0) return;
+    setStreamDrag({
+      channel,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      active: false,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!streamDrag) return;
+
+    const findTargetChannel = (clientX: number, clientY: number): string | null => {
+      const el = document.elementFromPoint(clientX, clientY);
+      const slotEl = el?.closest?.("[data-bento-slot-channel]") as HTMLElement | null;
+      return slotEl?.dataset.bentoSlotChannel ?? null;
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const cur = streamDragRef.current;
+      if (!cur) return;
+      const isNowActive = cur.active || Math.hypot(e.clientX - cur.startX, e.clientY - cur.startY) >= 6;
+      if (isNowActive && !cur.active) {
+        document.body.classList.add("bento-dragging");
+      }
+      const next = { ...cur, x: e.clientX, y: e.clientY, active: isNowActive };
+      streamDragRef.current = next;
+      setStreamDrag(next);
+
+      if (isNowActive) {
+        const hovered = findTargetChannel(e.clientX, e.clientY);
+        const validTarget = hovered && hovered !== cur.channel ? hovered : null;
+        if (validTarget !== streamDropTargetRef.current) {
+          streamDropTargetRef.current = validTarget;
+          setStreamDropTarget(validTarget);
+        }
+      }
+    };
+
+    const finishDrag = (commit: boolean, clientX: number, clientY: number) => {
+      document.body.classList.remove("bento-dragging");
+      const cur = streamDragRef.current;
+      if (cur?.active) {
+        suppressTabClickUntilRef.current = Date.now() + 250;
+        if (commit) {
+          const target = findTargetChannel(clientX, clientY) ?? streamDropTargetRef.current;
+          if (target && target !== cur.channel) {
+            handleSwapStreams(cur.channel, target);
+          }
+        }
+      }
+      streamDragRef.current = null;
+      streamDropTargetRef.current = null;
+      setStreamDrag(null);
+      setStreamDropTarget(null);
+    };
+
+    const onUp = (e: PointerEvent) => finishDrag(true, e.clientX, e.clientY);
+    const onCancel = (e: PointerEvent) => finishDrag(false, e.clientX, e.clientY);
+
+    window.addEventListener("pointermove", handlePointerMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    return () => {
+      document.body.classList.remove("bento-dragging");
+      window.removeEventListener("pointermove", handlePointerMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+    };
+  }, [Boolean(streamDrag), handleSwapStreams]);
+
   const handleCloseStream = (login: string) => {
     setActiveChannels((prev) => {
       const next = prev.filter((c) => c !== login);
@@ -403,20 +507,39 @@ export const App: React.FC = () => {
               Discover Live
             </button>
 
-            {activeChannels.map((ch) => {
+            {activeChannels.map((ch, idx) => {
               const info = channelMap[ch];
               const isCurrent = !showingDiscover && focusedChannel === ch;
+              const isTabDragging = Boolean(streamDrag?.active && streamDrag.channel === ch);
+              const isTabTarget = Boolean(streamDrag?.active && streamDropTarget === ch);
               return (
                 <div
                   key={ch}
-                  className={`stream-tab ${isCurrent ? "active" : ""}`}
+                  data-bento-slot-channel={ch}
+                  className={`stream-tab ${isCurrent ? "active" : ""} ${
+                    isTabDragging ? "dragging-source" : ""
+                  } ${isTabTarget ? "tab-drop-target" : ""}`}
+                  onPointerDown={(e) => {
+                    if (activeChannels.length > 1 && !(e.target as HTMLElement).closest("button")) {
+                      startStreamPointerDrag(e, ch);
+                    }
+                  }}
                   onClick={() => {
+                    if (Date.now() < suppressTabClickUntilRef.current) return;
                     setFocusedChannel(ch);
                     setShowingDiscover(false);
                   }}
                   role="button"
                   tabIndex={0}
+                  title={
+                    activeChannels.length > 1
+                      ? `Slot #${idx + 1} · ${info?.display_name ?? ch} (drag to reorder)`
+                      : info?.display_name ?? ch
+                  }
                 >
+                  {activeChannels.length > 1 && (
+                    <span className="stream-tab-slot">{idx + 1}</span>
+                  )}
                   <span className="live-pulse-dot" />
                   <span>{info?.display_name ?? ch}</span>
                   <button
@@ -436,7 +559,7 @@ export const App: React.FC = () => {
 
           <div className="stage-topbar-right">
             {activeChannels.length > 1 && (
-              <span className="meta-chip vermilion mono">
+              <span className="meta-chip vermilion mono" title="Drag stream handles or tabs to reorder">
                 <LayoutGrid size={11} />
                 Bento {activeChannels.length}x
               </span>
@@ -479,22 +602,39 @@ export const App: React.FC = () => {
           ) : (
             <div className="player-workspace">
               <div className={`bento-grid count-${Math.min(4, activeChannels.length)}`}>
-                {activeChannels.map((ch) => (
-                  <HlsPlayer
-                    key={ch}
-                    channel={ch}
-                    lowLatency={settings.low_latency}
-                    isFocused={focusedChannel === ch}
-                    multiCount={activeChannels.length}
-                    theaterMode={theaterMode}
-                    onFocus={() => setFocusedChannel(ch)}
-                    onClose={() => handleCloseStream(ch)}
-                    onToggleTheater={() => setTheaterMode((v) => !v)}
-                    onTelemetry={(t) => {
-                      if (focusedChannel === ch) setPlayerTelemetry(t);
-                    }}
-                  />
-                ))}
+                {stableDomChannels.map((ch) => {
+                  const slotIndex = activeChannels.indexOf(ch);
+                  const dragSourceInfo = streamDrag?.channel
+                    ? channelMap[streamDrag.channel]
+                    : null;
+                  return (
+                    <HlsPlayer
+                      key={ch}
+                      channel={ch}
+                      displayName={channelMap[ch]?.display_name ?? ch}
+                      slotIndex={slotIndex}
+                      lowLatency={settings.low_latency}
+                      isFocused={focusedChannel === ch}
+                      multiCount={activeChannels.length}
+                      theaterMode={theaterMode}
+                      isDragging={Boolean(streamDrag?.active && streamDrag.channel === ch)}
+                      isDropTarget={Boolean(streamDrag?.active && streamDropTarget === ch)}
+                      dragSourceName={
+                        streamDrag?.channel
+                          ? dragSourceInfo?.display_name ?? streamDrag.channel
+                          : null
+                      }
+                      onFocus={() => setFocusedChannel(ch)}
+                      onClose={() => handleCloseStream(ch)}
+                      onToggleTheater={() => setTheaterMode((v) => !v)}
+                      onStartTileDrag={(e) => startStreamPointerDrag(e, ch)}
+                      onMoveSlot={(delta) => handleMoveStreamSlot(ch, delta)}
+                      onTelemetry={(t) => {
+                        if (focusedChannel === ch) setPlayerTelemetry(t);
+                      }}
+                    />
+                  );
+                })}
               </div>
 
               {focusedChannel && (
@@ -655,6 +795,32 @@ export const App: React.FC = () => {
           defaultChannel={focusedChannel ?? topStreams[0]?.login ?? "jynxzi"}
           onClose={() => setDiagnosticsOpen(false)}
         />
+      )}
+
+      {streamDrag?.active && (
+        <div
+          className="drag-ghost-pill"
+          style={{ left: streamDrag.x + 14, top: streamDrag.y + 12 }}
+        >
+          <GripVertical size={13} color="var(--ink-muted)" />
+          {channelMap[streamDrag.channel]?.profile_image_url ? (
+            <img
+              className="drag-ghost-avatar"
+              src={channelMap[streamDrag.channel].profile_image_url!}
+              alt=""
+            />
+          ) : (
+            <span className="drag-ghost-avatar-fallback">{streamDrag.channel[0]}</span>
+          )}
+          <span className="drag-ghost-name">
+            {channelMap[streamDrag.channel]?.display_name ?? streamDrag.channel}
+          </span>
+          {streamDropTarget && (
+            <span className="drag-ghost-target">
+              ⇄ {channelMap[streamDropTarget]?.display_name ?? streamDropTarget}
+            </span>
+          )}
+        </div>
       )}
 
       {toast && <div className="toast">{toast}</div>}

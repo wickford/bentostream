@@ -1,6 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 import Hls from "hls.js";
 import {
+  ArrowLeftRight,
+  ChevronLeft,
+  ChevronRight,
+  GripVertical,
   Headphones,
   Maximize,
   Minimize,
@@ -26,25 +30,39 @@ interface QualityLevel {
 
 interface HlsPlayerProps {
   channel: string;
+  displayName?: string;
+  slotIndex: number;
   lowLatency: boolean;
   isFocused: boolean;
   multiCount: number;
   theaterMode: boolean;
+  isDragging?: boolean;
+  isDropTarget?: boolean;
+  dragSourceName?: string | null;
   onFocus: () => void;
   onClose?: () => void;
   onToggleTheater: () => void;
+  onStartTileDrag?: (e: React.PointerEvent) => void;
+  onMoveSlot?: (delta: -1 | 1) => void;
   onTelemetry?: (info: { resolution: string; codec: string; latencySec: number | null }) => void;
 }
 
 export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   channel,
+  displayName,
+  slotIndex,
   lowLatency,
   isFocused,
   multiCount,
   theaterMode,
+  isDragging = false,
+  isDropTarget = false,
+  dragSourceName = null,
   onFocus,
   onClose,
   onToggleTheater,
+  onStartTileDrag,
+  onMoveSlot,
   onTelemetry,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -286,9 +304,11 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   return (
     <div
       ref={containerRef}
+      data-bento-slot-channel={channel}
+      style={{ order: slotIndex }}
       className={`hls-player-card ${isFocused ? "focused" : ""} ${
         paused || qualityMenuOpen ? "controls-visible" : ""
-      }`}
+      } ${isDragging ? "tile-dragging" : ""} ${isDropTarget ? "tile-drop-target" : ""}`}
       onClick={onFocus}
     >
       <video
@@ -299,6 +319,17 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
         onPause={() => setPaused(true)}
         onDoubleClick={toggleFullscreen}
       />
+
+      {isDropTarget && (
+        <div className="tile-swap-overlay">
+          <div className="tile-swap-badge">
+            <ArrowLeftRight size={15} />
+            <span>
+              Swap {dragSourceName ?? "stream"} with #{slotIndex + 1} · {displayName ?? channel}
+            </span>
+          </div>
+        </div>
+      )}
 
       {audioOnly && status === "playing" && (
         <div className="audio-only-stage">
@@ -336,11 +367,33 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
         </div>
       )}
 
-      <div className="player-overlay-top">
+      <div
+        className="player-overlay-top"
+        onPointerDown={(e) => {
+          if (multiCount > 1 && onStartTileDrag && !(e.target as HTMLElement).closest("button")) {
+            onStartTileDrag(e);
+          }
+        }}
+      >
         <div className="player-ctrl-group">
+          {multiCount > 1 && onStartTileDrag && (
+            <button
+              type="button"
+              className="player-btn tile-drag-handle"
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                onStartTileDrag(e);
+              }}
+              onClick={(e) => e.stopPropagation()}
+              title="Drag onto another stream to swap positions"
+            >
+              <GripVertical size={13} />
+              <span className="tile-slot-num">#{slotIndex + 1}</span>
+            </button>
+          )}
           <button className="live-edge-btn" onClick={jumpToLiveEdge} title="Jump to live edge">
             <span className="live-pulse-dot" />
-            <span>{channel}</span>
+            <span>{displayName ?? channel}</span>
             {latencySec !== null && (
               <span style={{ color: "var(--ink-secondary)" }}>{latencySec.toFixed(1)}s</span>
             )}
@@ -354,13 +407,37 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
         </div>
 
         <div className="player-ctrl-group">
+          {multiCount > 1 && onMoveSlot && (
+            <div className="tile-nudge-group" onClick={(e) => e.stopPropagation()}>
+              <button
+                type="button"
+                className="player-btn"
+                style={{ padding: "0 6px" }}
+                disabled={slotIndex === 0}
+                onClick={() => onMoveSlot(-1)}
+                title="Move stream earlier in Bento grid"
+              >
+                <ChevronLeft size={14} />
+              </button>
+              <button
+                type="button"
+                className="player-btn"
+                style={{ padding: "0 6px" }}
+                disabled={slotIndex >= multiCount - 1}
+                onClick={() => onMoveSlot(1)}
+                title="Move stream later in Bento grid"
+              >
+                <ChevronRight size={14} />
+              </button>
+            </div>
+          )}
           <button
             className="player-btn"
             onClick={() => setReloadNonce((n) => n + 1)}
             title="Rotate clean stream token & reload HLS"
           >
             <RefreshCw size={13} />
-            Refresh Token
+            {multiCount <= 2 ? "Refresh Token" : ""}
           </button>
           {onClose && multiCount > 1 && (
             <button className="player-btn" onClick={onClose} title="Remove from Bento grid">

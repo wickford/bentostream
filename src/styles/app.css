@@ -642,13 +642,102 @@
   border-radius: 0;
 }
 
+.bento-grid.count-3 .hls-player-card,
+.bento-grid.count-4 .hls-player-card {
+  min-height: 200px;
+}
+
 .bento-grid:not(.count-1) .hls-player-card {
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
+  transition: border-color var(--ease-fast), opacity var(--ease-fast);
 }
 
 .bento-grid:not(.count-1) .hls-player-card.focused {
   border-color: var(--accent-vermilion);
+}
+
+.bento-grid:not(.count-1) .hls-player-card.tile-dragging {
+  opacity: 0.45;
+  border-style: dashed;
+  border-color: var(--border-strong);
+}
+
+.bento-grid:not(.count-1) .hls-player-card.tile-drop-target {
+  border-color: var(--accent-matcha);
+  box-shadow: inset 0 0 0 2px var(--accent-matcha);
+}
+
+.tile-swap-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  background: rgba(13, 15, 17, 0.56);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.tile-swap-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 15px;
+  border-radius: 99px;
+  background: var(--bg-rail);
+  border: 1px solid var(--accent-matcha);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: var(--shadow-popover);
+}
+
+.tile-drag-handle {
+  cursor: grab;
+  gap: 3px;
+  padding: 0 7px 0 5px;
+}
+
+.tile-drag-handle:active {
+  cursor: grabbing;
+}
+
+.tile-slot-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-secondary);
+}
+
+.tile-nudge-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.player-btn:disabled {
+  opacity: 0.32;
+  cursor: default;
+}
+
+.stream-tab-slot {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  background: rgba(255, 255, 255, 0.06);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.stream-tab.dragging-source {
+  opacity: 0.4;
+}
+
+.stream-tab.tab-drop-target {
+  border-color: var(--accent-matcha);
+  background: var(--accent-matcha-soft);
 }
 
 .hls-video {
