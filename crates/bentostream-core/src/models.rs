@@ -116,7 +116,7 @@ pub struct AppSettings {
     pub bento_layout: String,
     #[serde(default = "default_true")]
     pub auto_downgrade_unfocused: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub audio_follows_focus: bool,
     #[serde(default = "default_true")]
     pub chat_backfill_enabled: bool,
@@ -139,7 +139,7 @@ impl Default for AppSettings {
             auto_sync_rewards_panel: true,
             bento_layout: "grid".to_string(),
             auto_downgrade_unfocused: true,
-            audio_follows_focus: true,
+            audio_follows_focus: false,
             chat_backfill_enabled: true,
         }
     }

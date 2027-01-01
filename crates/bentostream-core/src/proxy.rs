@@ -179,7 +179,8 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers(Any);
 
     let mut router = Router::new()
         .route("/api/health", get(health_handler))
@@ -674,23 +675,23 @@ async fn recent_messages_handler(
     })
 }
 
+#[derive(Deserialize)]
+struct HlsMasterQuery {
+    codecs: Option<String>,
+}
+
 async fn hls_vod_master_handler(
     State(state): State<AppState>,
     Path(vod_id): Path<String>,
+    Query(q): Query<HlsMasterQuery>,
 ) -> Response {
     let manifest = state.adblock.active_manifest().await;
-    let oauth_token = state
-        .auth
-        .read()
-        .await
-        .as_ref()
-        .map(|s| s.access_token.clone());
     match state
         .gql
-        .fetch_vod_master_playlist(&manifest, &vod_id, oauth_token.as_deref())
+        .fetch_vod_master_playlist(&manifest, &vod_id, q.codecs.as_deref())
         .await
     {
-        Ok(m3u8) => m3u8_response(m3u8),
+        Ok(m3u8) => m3u8_response(m3u8, &[]),
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -1048,6 +1049,7 @@ async fn diagnostics_probe_handler(
 async fn hls_master_handler(
     State(state): State<AppState>,
     Path(channel): Path<String>,
+    Query(q): Query<HlsMasterQuery>,
 ) -> Response {
     let clean_channel = normalize_login(&channel);
     if clean_channel.is_empty() {
@@ -1055,12 +1057,6 @@ async fn hls_master_handler(
     }
 
     let settings = state.settings.read().await.clone();
-    let oauth_token = state
-        .auth
-        .read()
-        .await
-        .as_ref()
-        .map(|s| s.access_token.clone());
     let base_url = state.proxy_base_url().await;
 
     match state
@@ -1068,13 +1064,22 @@ async fn hls_master_handler(
         .fetch_proxied_master_playlist(
             &state.gql,
             &settings,
-            oauth_token.as_deref(),
             &clean_channel,
             &base_url,
+            q.codecs.as_deref(),
         )
         .await
     {
-        Ok(m3u8) => m3u8_response(m3u8),
+        Ok(outcome) => {
+            let mut extra: Vec<(&'static str, String)> = Vec::new();
+            if !outcome.restricted_bitrates.is_empty() {
+                extra.push((
+                    "x-bento-restricted-qualities",
+                    outcome.restricted_bitrates.join(","),
+                ));
+            }
+            m3u8_response(outcome.playlist, &extra)
+        }
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -1112,7 +1117,16 @@ async fn hls_media_handler(
         .fetch_clean_media_playlist(&state.gql, &settings, &q.channel, &upstream_url, &quality)
         .await
     {
-        Ok(m3u8) => m3u8_response(m3u8),
+        Ok(outcome) => {
+            let mut extra: Vec<(&'static str, String)> = Vec::new();
+            if let Some(action) = outcome.ad_action {
+                extra.push(("x-bento-ad-action", action));
+            }
+            if let Some(secs) = outcome.ad_break_duration_secs {
+                extra.push(("x-bento-ad-break-secs", secs.to_string()));
+            }
+            m3u8_response(outcome.playlist, &extra)
+        }
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -1135,7 +1149,7 @@ fn is_allowed_hls_upstream(raw: &str) -> bool {
         || h == "localhost"
 }
 
-fn m3u8_response(body: String) -> Response {
+fn m3u8_response(body: String, extra_headers: &[(&'static str, String)]) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
@@ -1145,6 +1159,14 @@ fn m3u8_response(body: String) -> Response {
         header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, no-store, must-revalidate"),
     );
+    for (k, v) in extra_headers {
+        if let (Ok(name), Ok(val)) = (
+            axum::http::header::HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(v),
+        ) {
+            headers.insert(name, val);
+        }
+    }
     (StatusCode::OK, headers, body).into_response()
 }
 

@@ -64,7 +64,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_sync_rewards_panel: true,
   bento_layout: "grid",
   auto_downgrade_unfocused: true,
-  audio_follows_focus: true,
+  audio_follows_focus: false,
   chat_backfill_enabled: true,
 };
 
@@ -896,6 +896,8 @@ export const App: React.FC = () => {
                       key={ch}
                       channel={ch}
                       displayName={channelMap[ch]?.display_name ?? ch}
+                      previewImageUrl={channelMap[ch]?.stream?.preview_image_url ?? null}
+                      avatarUrl={channelMap[ch]?.profile_image_url ?? null}
                       slotIndex={slotIndex}
                       lowLatency={settings.low_latency}
                       isFocused={focusedChannel === ch}

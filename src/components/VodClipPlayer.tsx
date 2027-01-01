@@ -1,22 +1,26 @@
-import React, { useEffect, useRef, useState } from "react";
-import Hls from "hls.js";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import type Hls from "hls.js";
 import {
   ExternalLink,
   FastForward,
+  Loader2,
   Pause,
   PictureInPicture2,
   Play,
   RefreshCw,
   Repeat,
   Rewind,
+  Subtitles,
   Tv2,
   Volume2,
   VolumeX,
   X,
 } from "lucide-react";
 import { getVodMasterUrl, openExternalUrl } from "../api/client";
+import { useMediaSurface } from "../hooks/useMediaSurface";
 import type { ClipItem, VodItem } from "../types";
 import { formatDuration } from "../utils/format";
+import { loadHlsClass } from "../utils/hlsLoader";
 import { BentoSelect } from "./BentoSelect";
 
 export type ArchiveMedia =
@@ -64,17 +68,15 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
   channelDisplayName,
   onClose,
 }) => {
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
-  const hudTimerRef = useRef<number | null>(null);
+  const pointerScrubbingRef = useRef(false);
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [paused, setPaused] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [volume, setVolume] = useState(0.8);
   const [currentTime, setCurrentTime] = useState(0);
+  const [bufferedEnd, setBufferedEnd] = useState(0);
+  const [isSeeking, setIsSeeking] = useState(false);
+  const [scrubTime, setScrubTime] = useState(0);
   const [duration, setDuration] = useState(
     media.kind === "vod" ? media.item.length_seconds : media.item.duration_seconds
   );
@@ -83,55 +85,116 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
   const [vodLevels, setVodLevels] = useState<QualityLevel[]>([]);
   const [currentVodLevel, setCurrentVodLevel] = useState(-1);
   const [clipQualityIdx, setClipQualityIdx] = useState(0);
-  const [hudText, setHudText] = useState<string | null>(null);
   const [resumedFrom, setResumedFrom] = useState<number | null>(null);
+  const [hasCaptions, setHasCaptions] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(false);
 
-  const volumeRef = useRef(volume);
-  const mutedRef = useRef(muted);
-  volumeRef.current = volume;
-  mutedRef.current = muted;
+  const {
+    containerRef,
+    videoRef,
+    volume,
+    muted,
+    paused,
+    isBuffering,
+    isPiP,
+    isFullscreen,
+    hudText,
+    setMuted,
+    setIsBuffering,
+    flashHud,
+    togglePlay,
+    toggleMute,
+    adjustVolume,
+    setVolumeLevel,
+    togglePiP,
+    toggleFullscreen,
+    handleAuxClick,
+    handleMiddleMouseDown,
+  } = useMediaSurface({
+    initialMuted: false,
+    initialVolume: 0.8,
+    playbackRate,
+    loop: media.kind === "clip" && loopClip,
+  });
+
+  const durationRef = useRef(duration);
+  durationRef.current = duration;
 
   const mediaKey = media.kind === "vod" ? `vod:${media.item.id}` : `clip:${media.item.slug}`;
 
-  const flashHud = (label: string) => {
-    setHudText(label);
-    if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
-    hudTimerRef.current = window.setTimeout(() => setHudText(null), 900);
-  };
+  const seekTo = useCallback(
+    (targetSeconds: number, hudLabel?: string) => {
+      const v = videoRef.current;
+      const total = v?.duration && Number.isFinite(v.duration) ? v.duration : durationRef.current;
+      const clamped = Math.max(0, Math.min(total || targetSeconds, targetSeconds));
+      if (v) v.currentTime = clamped;
+      setCurrentTime(clamped);
+      if (hudLabel) flashHud(hudLabel);
+    },
+    [flashHud, videoRef]
+  );
 
+  const seekBy = useCallback(
+    (delta: number) => {
+      const v = videoRef.current;
+      if (!v) return;
+      seekTo(v.currentTime + delta, delta > 0 ? `+${delta}s` : `${delta}s`);
+    },
+    [seekTo, videoRef]
+  );
+
+  // Full VOD/Clip keyboard shortcuts (Space/K, M, F, J/L/Arrows, 0-9 percentage jumps)
   useEffect(() => {
-    return () => {
-      if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (e.key === " " || e.key === "k" || e.key === "K") {
+        e.preventDefault();
+        togglePlay();
+        flashHud(videoRef.current?.paused ? "Paused" : "Playing");
+      } else if (e.key === "m" || e.key === "M") {
+        e.preventDefault();
+        toggleMute(true);
+      } else if (e.key === "f" || e.key === "F") {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.key === "ArrowLeft" || e.key === "j" || e.key === "J") {
+        e.preventDefault();
+        seekBy(-10);
+      } else if (e.key === "ArrowRight" || e.key === "l" || e.key === "L") {
+        e.preventDefault();
+        seekBy(10);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        adjustVolume(0.05, true);
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        adjustVolume(-0.05, true);
+      } else if (e.key >= "0" && e.key <= "9") {
+        const total = videoRef.current?.duration || durationRef.current;
+        if (total > 0) {
+          e.preventDefault();
+          const pct = Number(e.key) * 10;
+          const next = (total * pct) / 100;
+          seekTo(next, `${pct}% (${formatDuration(next)})`);
+        }
+      }
     };
-  }, []);
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [togglePlay, toggleMute, toggleFullscreen, seekBy, seekTo, adjustVolume, flashHud, videoRef]);
 
-  useEffect(() => {
-    const el = containerRef.current;
-    if (!el) return;
-    const onWheel = (e: WheelEvent) => {
-      if ((e.target as HTMLElement | null)?.closest(".bento-select-menu")) return;
-      e.preventDefault();
-      const step = e.deltaY < 0 ? 0.05 : -0.05;
-      const baseVol = mutedRef.current ? 0 : volumeRef.current;
-      const nextVol = Math.max(0, Math.min(1, Math.round((baseVol + step) * 100) / 100));
-      setVolume(nextVol);
-      setMuted(nextVol === 0);
-      flashHud(nextVol === 0 ? "Muted" : `Volume ${Math.round(nextVol * 100)}%`);
-    };
-    el.addEventListener("wheel", onWheel, { passive: false });
-    return () => el.removeEventListener("wheel", onWheel);
-  }, []);
-
-  useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.muted = muted;
-      videoRef.current.volume = volume;
-      videoRef.current.playbackRate = playbackRate;
-      videoRef.current.loop = media.kind === "clip" && loopClip;
-    }
-  }, [muted, volume, playbackRate, loopClip, media.kind]);
-
-  // Load VOD HLS or Clip MP4 source
+  // Load VOD HLS (lazy-loaded hls.js) or direct signed Clip MP4
   useEffect(() => {
     let cancelled = false;
     const video = videoRef.current;
@@ -143,8 +206,14 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
     setCurrentVodLevel(-1);
     setClipQualityIdx(0);
     setCurrentTime(0);
+    setBufferedEnd(0);
+    setIsSeeking(false);
     setResumedFrom(null);
+    setHasCaptions(false);
+    setCaptionsEnabled(false);
+    setIsBuffering(false);
     setLoopClip(media.kind === "clip");
+    setDuration(media.kind === "vod" ? media.item.length_seconds : media.item.duration_seconds);
 
     const destroyHls = () => {
       if (hlsRef.current) {
@@ -180,18 +249,18 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
 
     const startVod = async () => {
       destroyHls();
-      const masterUrl = await getVodMasterUrl(vodId);
+      const [HlsCtor, masterUrl] = await Promise.all([loadHlsClass(), getVodMasterUrl(vodId)]);
       if (cancelled) return;
 
-      if (Hls.isSupported()) {
-        const hls = new Hls({
+      if (HlsCtor.isSupported()) {
+        const hls = new HlsCtor({
           enableWorker: true,
           maxBufferLength: 30,
           backBufferLength: 20,
         });
         hlsRef.current = hls;
 
-        hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
+        hls.on(HlsCtor.Events.MANIFEST_PARSED, (_evt, data) => {
           if (cancelled) return;
           const mapped: QualityLevel[] = data.levels.map((lvl, idx) => {
             const fps = lvl.frameRate ? Math.round(lvl.frameRate) : "";
@@ -201,6 +270,7 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
             };
           });
           setVodLevels(mapped);
+          setHasCaptions((hls.subtitleTracks?.length ?? 0) > 0);
           setStatus("ready");
           if (savedSec > 10 && savedSec < media.item.length_seconds - 15) {
             video.currentTime = savedSec;
@@ -214,12 +284,18 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
           });
         });
 
-        hls.on(Hls.Events.ERROR, (_evt, data) => {
+        hls.on(HlsCtor.Events.SUBTITLE_TRACKS_UPDATED, () => {
+          if (cancelled) return;
+          setHasCaptions((hls.subtitleTracks?.length ?? 0) > 0);
+        });
+
+        hls.on(HlsCtor.Events.ERROR, (_evt, data) => {
           if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
             hls.recoverMediaError();
           } else {
             setStatus("error");
+            setIsBuffering(false);
             setErrorMsg(
               "Unable to load VOD playback (some broadcasters restrict past broadcasts to subscribers)."
             );
@@ -246,6 +322,7 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
     startVod().catch((err) => {
       if (!cancelled) {
         setStatus("error");
+        setIsBuffering(false);
         setErrorMsg(err instanceof Error ? err.message : "Failed to load VOD");
       }
     });
@@ -272,7 +349,7 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
       }
       destroyHls();
     };
-  }, [mediaKey]);
+  }, [mediaKey, setMuted, setIsBuffering, videoRef]);
 
   const handleClipQualitySwitch = (idx: number) => {
     if (media.kind !== "clip") return;
@@ -289,55 +366,26 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
     }
   };
 
-  const togglePlay = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    if (v.paused) {
-      v.play().catch(() => {});
-    } else {
-      v.pause();
+  const toggleCaptions = () => {
+    const hls = hlsRef.current;
+    if (!hls || !hls.subtitleTracks?.length) return;
+    const next = !captionsEnabled;
+    setCaptionsEnabled(next);
+    hls.subtitleTrack = next ? 0 : -1;
+    hls.subtitleDisplay = next;
+    flashHud(next ? "Captions On" : "Captions Off");
+  };
+
+  const updateBuffered = (v: HTMLVideoElement) => {
+    if (v.buffered && v.buffered.length > 0) {
+      setBufferedEnd(v.buffered.end(v.buffered.length - 1));
     }
   };
 
-  const seekBy = (delta: number) => {
-    const v = videoRef.current;
-    if (!v) return;
-    const next = Math.max(0, Math.min(v.duration || duration, v.currentTime + delta));
-    v.currentTime = next;
-    setCurrentTime(next);
-    flashHud(delta > 0 ? `+${delta}s` : `${delta}s`);
-  };
-
-  const handleAuxClick = (e: React.MouseEvent) => {
-    if (e.button === 1) {
-      e.preventDefault();
-      const next = !mutedRef.current;
-      setMuted(next);
-      flashHud(next ? "Muted" : `Volume ${Math.round(volumeRef.current * 100)}%`);
-    }
-  };
-
-  const togglePiP = async () => {
-    const v = videoRef.current;
-    if (!v) return;
-    try {
-      if (document.pictureInPictureElement) await document.exitPictureInPicture();
-      else if (document.pictureInPictureEnabled) await v.requestPictureInPicture();
-    } catch {
-      // ignore
-    }
-  };
-
-  const toggleFullscreen = async () => {
-    const el = containerRef.current;
-    if (!el) return;
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await el.requestFullscreen();
-    } catch {
-      // ignore
-    }
-  };
+  const displayedTime = isSeeking ? scrubTime : currentTime;
+  const safeDuration = Math.max(1, duration);
+  const playedPct = Math.min(100, Math.max(0, (displayedTime / safeDuration) * 100));
+  const bufferedPct = Math.min(100, Math.max(0, (bufferedEnd / safeDuration) * 100));
 
   const externalTwitchUrl =
     media.kind === "vod"
@@ -349,9 +397,7 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
       <div
         ref={containerRef}
         className="hls-player-card archive-player-card controls-visible"
-        onMouseDown={(e) => {
-          if (e.button === 1) e.preventDefault();
-        }}
+        onMouseDown={handleMiddleMouseDown}
         onAuxClick={handleAuxClick}
       >
         <video
@@ -360,17 +406,29 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
           playsInline
           onClick={togglePlay}
           onDoubleClick={toggleFullscreen}
-          onPlay={() => setPaused(false)}
-          onPause={() => setPaused(true)}
-          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+          onProgress={(e) => updateBuffered(e.currentTarget)}
+          onTimeUpdate={(e) => {
+            if (!isSeeking) {
+              setCurrentTime(e.currentTarget.currentTime);
+            }
+            updateBuffered(e.currentTarget);
+          }}
           onLoadedMetadata={(e) => {
             if (Number.isFinite(e.currentTarget.duration) && e.currentTarget.duration > 0) {
               setDuration(e.currentTarget.duration);
             }
+            updateBuffered(e.currentTarget);
           }}
         />
 
         {hudText && <div className="player-volume-hud">{hudText}</div>}
+
+        {status === "ready" && isBuffering && (
+          <div className="player-buffering-pill" aria-live="polite">
+            <Loader2 size={15} className="spin" />
+            <span>Buffering…</span>
+          </div>
+        )}
 
         {status === "loading" && (
           <div className="player-state-banner">
@@ -421,39 +479,64 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
 
         <div className="archive-bottom-controls" onClick={(e) => e.stopPropagation()}>
           <div className="archive-seek-row">
-            <span className="archive-time mono">{formatDuration(currentTime)}</span>
-            <input
-              type="range"
-              className="archive-seek-bar"
-              min={0}
-              max={Math.max(1, duration)}
-              step={1}
-              value={Math.min(currentTime, duration)}
-              onChange={(e) => {
-                const next = Number(e.target.value);
-                setCurrentTime(next);
-                if (videoRef.current) videoRef.current.currentTime = next;
-              }}
-              aria-label="Seek timeline"
-            />
+            <span className="archive-time mono">{formatDuration(displayedTime)}</span>
+            <div className="archive-seek-wrap">
+              <div className="archive-seek-track">
+                <div className="archive-seek-buffered" style={{ width: `${bufferedPct}%` }} />
+                <div className="archive-seek-played" style={{ width: `${playedPct}%` }} />
+              </div>
+              <input
+                type="range"
+                className="archive-seek-bar"
+                min={0}
+                max={safeDuration}
+                step={1}
+                value={Math.min(displayedTime, safeDuration)}
+                onPointerDown={() => {
+                  pointerScrubbingRef.current = true;
+                  setIsSeeking(true);
+                  setScrubTime(currentTime);
+                }}
+                onChange={(e) => {
+                  const next = Number(e.target.value);
+                  if (pointerScrubbingRef.current) {
+                    setScrubTime(next);
+                  } else {
+                    // Keyboard or direct click without drag commits immediately
+                    seekTo(next);
+                  }
+                }}
+                onPointerUp={(e) => {
+                  const next = Number((e.currentTarget as HTMLInputElement).value);
+                  pointerScrubbingRef.current = false;
+                  setIsSeeking(false);
+                  seekTo(next);
+                }}
+                onPointerCancel={() => {
+                  pointerScrubbingRef.current = false;
+                  setIsSeeking(false);
+                }}
+                aria-label="Seek timeline"
+              />
+            </div>
             <span className="archive-time mono">{formatDuration(duration)}</span>
           </div>
 
           <div className="archive-ctrl-row">
             <div className="player-ctrl-group player-ctrl-group--left">
-              <button className="player-btn" onClick={togglePlay} title={paused ? "Play" : "Pause"}>
+              <button className="player-btn" onClick={togglePlay} title={paused ? "Play (Space)" : "Pause (Space)"}>
                 {paused ? <Play size={15} /> : <Pause size={15} />}
               </button>
-              <button className="player-btn" onClick={() => seekBy(-10)} title="Back 10s">
+              <button className="player-btn" onClick={() => seekBy(-10)} title="Back 10s (J or ←)">
                 <Rewind size={14} />
               </button>
-              <button className="player-btn" onClick={() => seekBy(10)} title="Forward 10s">
+              <button className="player-btn" onClick={() => seekBy(10)} title="Forward 10s (L or →)">
                 <FastForward size={14} />
               </button>
               <button
                 className="player-btn"
-                onClick={() => setMuted((m) => !m)}
-                title={muted ? "Unmute" : "Mute"}
+                onClick={() => toggleMute(false)}
+                title={muted ? "Unmute (M or middle-click)" : "Mute (M or middle-click)"}
               >
                 {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
               </button>
@@ -464,11 +547,7 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
                 max={1}
                 step={0.05}
                 value={muted ? 0 : volume}
-                onChange={(e) => {
-                  const v = parseFloat(e.target.value);
-                  setVolume(v);
-                  if (v > 0 && muted) setMuted(false);
-                }}
+                onChange={(e) => setVolumeLevel(parseFloat(e.target.value))}
                 aria-label="Volume"
               />
             </div>
@@ -481,6 +560,15 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
                   title="Loop clip"
                 >
                   <Repeat size={13} />
+                </button>
+              )}
+              {hasCaptions && (
+                <button
+                  className={`player-btn ${captionsEnabled ? "active" : ""}`}
+                  onClick={toggleCaptions}
+                  title={captionsEnabled ? "Turn Closed Captions off" : "Turn Closed Captions on"}
+                >
+                  <Subtitles size={14} />
                 </button>
               )}
               <BentoSelect
@@ -529,10 +617,18 @@ export const VodClipPlayer: React.FC<VodClipPlayerProps> = ({
                   }))}
                 />
               )}
-              <button className="player-btn" onClick={togglePiP} title="Picture-in-Picture">
+              <button
+                className={`player-btn ${isPiP ? "active" : ""}`}
+                onClick={togglePiP}
+                title="Picture-in-Picture"
+              >
                 <PictureInPicture2 size={14} />
               </button>
-              <button className="player-btn" onClick={toggleFullscreen} title="Fullscreen">
+              <button
+                className={`player-btn ${isFullscreen ? "active" : ""}`}
+                onClick={toggleFullscreen}
+                title="Fullscreen (F)"
+              >
                 FS
               </button>
             </div>

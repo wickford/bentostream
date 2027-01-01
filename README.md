@@ -12,7 +12,7 @@ BentoStream replaces cluttered browser tabs and flaky extensions with a single, 
 - **VODs, Clips & Offline-Channel Chat** — Click any offline streamer (or **VODs & Clips** on a live stream) to hang out in their offline chat while browsing and playing ad-free past broadcasts (with saved resume progress and playback speed) and top Clips filtered by timeframe.
 - **Built-In Ad Blocker** — Blocks and bypasses Twitch video ads automatically out of the box. Ad-block rules live separately from the app binary and update automatically, so fixes roll out without needing to reinstall the app.
 - **Streamer Folders & Organization** — Sort followed channels into collapsible, color-coded folders. Organize streamers via drag-and-drop, right-click **Move to folder**, or the quick-assign menu, and middle-click any live streamer to add them straight to Bento view. Folders are saved locally on your computer so clearing browser cookies will never wipe them.
-- **Multi-Stream Bento View (Grid & Spotlight)** — Watch up to **4 live streams side-by-side** in equal Grid or **Spotlight** (1 large primary + side stack) layouts, drag to reorder tiles, auto-cap unfocused tiles to **Eco ≤480p** to save CPU/GPU/bandwidth, and let **Audio Focus** automatically unmute whichever tile you click.
+- **Multi-Stream Bento View (Grid & Spotlight)** — Watch up to **4 live streams side-by-side** in equal Grid or **Spotlight** (1 large primary + side stack) layouts, drag to reorder tiles, auto-cap unfocused tiles to **Eco ≤480p** (or **Sleep** any tile's video decoder while keeping its chat connected), and optionally toggle **Audio Focus** (off by default) if you want audio to follow clicks.
 - **Built-In Chat & Third-Party Emotes** — Single-socket multi-channel native chat with instant recent-message backfill on join, **7TV, BetterTTV, and FrankerFaceZ** emotes (with zero-width emote stacking), searchable emote picker, `:emote:` / `@user` Tab autocomplete, reply threads, self-mention highlights, clickable user history cards, Watch Streak milestone callouts, and Channel Points redemption cards.
 - **First-Party Watch Streaks, Bonus Orbs & Channel Points** — Sends official Twitch watch-time heartbeats (up to Twitch's 2-channel concurrency limit) so you keep earning Watch Streaks and passive Channel Points while watching ad-free, shows each streamer's live rewards catalog, and includes an auto-syncing docked first-party Twitch panel for clicking **+50 bonus orbs**, redeeming custom rewards, voting in predictions, and sharing Watch Streak milestones.
 - **Zero Login Required (Optional Twitch Sync)** — Watch live streams, VODs, and clips, discover channels, organize folders, and read chat immediately without signing in. Connect your Twitch account with one click whenever you want to import your followed channels, track Watch Streaks, and send chat messages.
@@ -44,9 +44,9 @@ BentoStream replaces cluttered browser tabs and flaky extensions with a single, 
 - Click **Backup** in the bottom-left to export your folders to JSON or import an existing list (also compatible with exports from the `twitch-folders` browser extension).
 
 ### 2. Watch & Multi-Stream
-- Click any streamer to start watching immediately.
-- Hover a live streamer in the sidebar (or in **Discover**) and click the **grid icon** to add them to a **2–4 stream Bento Multi-View**.
-- **Shortcuts:** Press `T` for Theater Mode, `C` to toggle Chat.
+- Click any streamer to start watching immediately (clicking an offline streamer opens their VODs, Clips, and live offline chat).
+- Hover a live streamer in the sidebar (or in **Discover**) and click the **grid icon**—or **middle-click** any live streamer—to add them to a **2–4 stream Bento Multi-View**.
+- **Shortcuts:** `Space`/`K` play-pause, `M` mute (or middle-click video), `↑`/`↓` or scroll-wheel volume, `F` fullscreen, `T` Theater Mode, `C` toggle Chat; on VODs/Clips, `←`/`→` or `J`/`L` skip ±10s and `0`–`9` jump 0%–90%.
 
 ### 3. Connect Your Twitch Account *(Optional — for Syncing Follows, Watch Streaks & Chatting)*
 BentoStream uses official **Twitch OAuth 2.0 Device Code Flow** through your real system browser so you never hit Twitch's *"Your browser is not currently supported"* login block:

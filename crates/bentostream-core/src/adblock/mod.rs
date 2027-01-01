@@ -1,8 +1,9 @@
 pub mod hls_rewriter;
 pub mod manifest;
 
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
@@ -20,11 +21,41 @@ use crate::models::{
 use crate::twitch_gql::TwitchGqlClient;
 
 const MAX_RECENT_EVENTS: usize = 40;
+const BACKUP_CACHE_TTL: Duration = Duration::from_secs(25);
+const CLEAN_MEDIA_TTL: Duration = Duration::from_secs(45);
+
+#[derive(Debug, Clone)]
+pub struct MasterPlaylistOutcome {
+    pub playlist: String,
+    pub restricted_bitrates: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaPlaylistOutcome {
+    pub playlist: String,
+    pub ad_action: Option<String>,
+    pub ad_break_duration_secs: Option<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct CachedBackup {
+    profile_name: String,
+    media_url: String,
+    expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct CachedCleanMedia {
+    playlist: String,
+    saved_at: Instant,
+}
 
 #[derive(Debug, Clone)]
 pub struct AdblockEngine {
     manifest_mgr: Arc<RwLock<ManifestManager>>,
     stats: Arc<RwLock<AdblockStats>>,
+    backup_cache: Arc<RwLock<HashMap<(String, String), CachedBackup>>>,
+    last_clean_media: Arc<RwLock<HashMap<(String, String), CachedCleanMedia>>>,
 }
 
 impl AdblockEngine {
@@ -36,6 +67,8 @@ impl AdblockEngine {
         Self {
             manifest_mgr: Arc::new(RwLock::new(manifest_mgr)),
             stats: Arc::new(RwLock::new(stats)),
+            backup_cache: Arc::new(RwLock::new(HashMap::new())),
+            last_clean_media: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -77,6 +110,8 @@ impl AdblockEngine {
             active_strategy,
             ..Default::default()
         };
+        self.backup_cache.write().await.clear();
+        self.last_clean_media.write().await.clear();
     }
 
     async fn record_event(&self, channel: &str, kind: &str, detail: String) {
@@ -101,10 +136,10 @@ impl AdblockEngine {
         &self,
         gql: &TwitchGqlClient,
         settings: &AppSettings,
-        oauth_token: Option<&str>,
         channel: &str,
         proxy_base_url: &str,
-    ) -> Result<String> {
+        codecs_override: Option<&str>,
+    ) -> Result<MasterPlaylistOutcome> {
         let manifest = self.active_manifest().await;
         let strategy = settings.active_strategy;
 
@@ -129,7 +164,10 @@ impl AdblockEngine {
                     format!("Served clean master playlist via {}", proxy_name),
                 )
                 .await;
-                return Ok(rewrite_master_playlist(&raw, channel, proxy_base_url));
+                return Ok(MasterPlaylistOutcome {
+                    playlist: rewrite_master_playlist(&raw, channel, proxy_base_url),
+                    restricted_bitrates: vec![],
+                });
             }
         }
 
@@ -153,21 +191,21 @@ impl AdblockEngine {
 
         let mut last_err = None;
         for profile in &profiles {
-            // For ad-blocking strategies, intentionally omit user OAuth on spoofed embed/ios
-            // token requests unless falling back to site_default, matching clean-token patterns.
-            let use_oauth = if profile.player_type == "site" && profile.platform == "web" {
-                oauth_token
-            } else {
-                None
-            };
-
+            // Never forward third-party Device Code OAuth tokens to Twitch's first-party GQL Client-ID
+            // (Twitch rejects mismatched Client-ID/token pairs with HTTP 401).
             match gql
-                .fetch_playback_access_token(&manifest, channel, profile, use_oauth)
+                .fetch_playback_access_token(&manifest, channel, profile, None)
                 .await
             {
                 Ok(tok) if !tok.is_forbidden => {
                     match gql
-                        .fetch_usher_master_playlist(&manifest, channel, &tok, settings.low_latency)
+                        .fetch_usher_master_playlist(
+                            &manifest,
+                            channel,
+                            &tok,
+                            settings.low_latency,
+                            codecs_override,
+                        )
                         .await
                     {
                         Ok(master_m3u8) => {
@@ -181,11 +219,14 @@ impl AdblockEngine {
                                 ),
                             )
                             .await;
-                            return Ok(rewrite_master_playlist(
-                                &master_m3u8,
-                                channel,
-                                proxy_base_url,
-                            ));
+                            return Ok(MasterPlaylistOutcome {
+                                playlist: rewrite_master_playlist(
+                                    &master_m3u8,
+                                    channel,
+                                    proxy_base_url,
+                                ),
+                                restricted_bitrates: tok.restricted_bitrates,
+                            });
                         }
                         Err(e) => {
                             last_err = Some(e);
@@ -219,7 +260,10 @@ impl AdblockEngine {
                     format!("Failover master playlist via {}", proxy_name),
                 )
                 .await;
-                return Ok(rewrite_master_playlist(&raw, channel, proxy_base_url));
+                return Ok(MasterPlaylistOutcome {
+                    playlist: rewrite_master_playlist(&raw, channel, proxy_base_url),
+                    restricted_bitrates: vec![],
+                });
             }
         }
 
@@ -227,7 +271,7 @@ impl AdblockEngine {
     }
 
     /// Fetches a media playlist, inspects for stitched ad segments, and applies
-    /// either backup clean stream swapping or local segment stripping per strategy.
+    /// cached backup clean-stream swapping or local segment stripping per strategy.
     pub async fn fetch_clean_media_playlist(
         &self,
         gql: &TwitchGqlClient,
@@ -235,10 +279,11 @@ impl AdblockEngine {
         channel: &str,
         upstream_url: &str,
         quality: &str,
-    ) -> Result<String> {
+    ) -> Result<MediaPlaylistOutcome> {
         let manifest = self.active_manifest().await;
         let strategy = settings.active_strategy;
         let raw_media = gql.fetch_text_url(upstream_url).await?;
+        let cache_key = (channel.to_lowercase(), quality.to_lowercase());
 
         {
             let mut s = self.stats.write().await;
@@ -247,14 +292,36 @@ impl AdblockEngine {
         }
 
         if matches!(strategy, StrategyKind::Passthrough) {
-            return Ok(raw_media);
+            return Ok(MediaPlaylistOutcome {
+                playlist: raw_media,
+                ad_action: None,
+                ad_break_duration_secs: None,
+            });
         }
 
         let analyzed =
             analyze_and_strip_media_playlist(&raw_media, &manifest.ad_detection, true);
 
         if !analyzed.ad_detected {
-            return Ok(raw_media);
+            // Save clean playlist snapshot so we can avoid 0-segment stalls if a future break strips all segments
+            if analyzed.live_segments_remaining > 0 {
+                let mut cache = self.last_clean_media.write().await;
+                if cache.len() > 24 {
+                    cache.retain(|_, v| v.saved_at.elapsed() < CLEAN_MEDIA_TTL);
+                }
+                cache.insert(
+                    cache_key,
+                    CachedCleanMedia {
+                        playlist: raw_media.clone(),
+                        saved_at: Instant::now(),
+                    },
+                );
+            }
+            return Ok(MediaPlaylistOutcome {
+                playlist: raw_media,
+                ad_action: None,
+                ad_break_duration_secs: None,
+            });
         }
 
         {
@@ -263,6 +330,7 @@ impl AdblockEngine {
         }
 
         // In AutoFailover or GqlClientSpoof, attempt fetching a clean backup stream variant first
+        // (reusing the cached backup media URL for 25s during an active ad break).
         if matches!(
             strategy,
             StrategyKind::AutoFailover | StrategyKind::GqlClientSpoof
@@ -285,7 +353,11 @@ impl AdblockEngine {
                     ),
                 )
                 .await;
-                return Ok(clean_backup);
+                return Ok(MediaPlaylistOutcome {
+                    playlist: clean_backup,
+                    ad_action: Some(format!("backup:{}", backup_profile)),
+                    ad_break_duration_secs: analyzed.ad_break_duration_secs,
+                });
             }
         }
 
@@ -305,7 +377,26 @@ impl AdblockEngine {
         )
         .await;
 
-        Ok(analyzed.playlist)
+        // Avoid serving a 0-segment broken playlist during full pre-roll/mid-roll breaks
+        // when we have a recent clean playlist snapshot in memory.
+        let final_playlist = if analyzed.live_segments_remaining == 0 {
+            let cached_clean = {
+                let guard = self.last_clean_media.read().await;
+                guard
+                    .get(&cache_key)
+                    .filter(|c| c.saved_at.elapsed() < CLEAN_MEDIA_TTL)
+                    .map(|c| c.playlist.clone())
+            };
+            cached_clean.unwrap_or(analyzed.playlist)
+        } else {
+            analyzed.playlist
+        };
+
+        Ok(MediaPlaylistOutcome {
+            playlist: final_playlist,
+            ad_action: Some("stripped".to_string()),
+            ad_break_duration_secs: analyzed.ad_break_duration_secs,
+        })
     }
 
     async fn try_backup_clean_media(
@@ -316,6 +407,31 @@ impl AdblockEngine {
         channel: &str,
         desired_quality: &str,
     ) -> Option<(String, String)> {
+        let key = (channel.to_lowercase(), desired_quality.to_lowercase());
+
+        // Fast path: reuse cached clean backup variant URL for 25s during an ongoing ad break
+        let cached = {
+            let guard = self.backup_cache.read().await;
+            guard
+                .get(&key)
+                .filter(|c| Instant::now() < c.expires_at)
+                .cloned()
+        };
+        if let Some(entry) = cached {
+            if let Ok(backup_media) = gql.fetch_text_url(&entry.media_url).await {
+                let check = analyze_and_strip_media_playlist(
+                    &backup_media,
+                    &manifest.ad_detection,
+                    false,
+                );
+                if !check.ad_detected && check.live_segments_remaining > 0 {
+                    return Some((entry.profile_name, backup_media));
+                }
+            }
+            // Cached backup expired or picked up an ad — evict and re-resolve below
+            self.backup_cache.write().await.remove(&key);
+        }
+
         for profile in &manifest.gql.backup_profiles {
             let Ok(tok) = gql
                 .fetch_playback_access_token(manifest, channel, profile, None)
@@ -326,8 +442,15 @@ impl AdblockEngine {
             if tok.is_forbidden {
                 continue;
             }
+            // Use safe H.264 for clean backup failover streams so any GPU decodes seamlessly
             let Ok(master) = gql
-                .fetch_usher_master_playlist(manifest, channel, &tok, settings.low_latency)
+                .fetch_usher_master_playlist(
+                    manifest,
+                    channel,
+                    &tok,
+                    settings.low_latency,
+                    Some("h264"),
+                )
                 .await
             else {
                 continue;
@@ -341,7 +464,19 @@ impl AdblockEngine {
             };
             let check =
                 analyze_and_strip_media_playlist(&backup_media, &manifest.ad_detection, false);
-            if !check.ad_detected {
+            if !check.ad_detected && check.live_segments_remaining > 0 {
+                let mut guard = self.backup_cache.write().await;
+                if guard.len() > 24 {
+                    guard.retain(|_, v| Instant::now() < v.expires_at);
+                }
+                guard.insert(
+                    key,
+                    CachedBackup {
+                        profile_name: profile.name.clone(),
+                        media_url: chosen.url.clone(),
+                        expires_at: Instant::now() + BACKUP_CACHE_TTL,
+                    },
+                );
                 return Some((profile.name.clone(), backup_media));
             }
         }
@@ -439,7 +574,7 @@ impl AdblockEngine {
         let gql_latency_ms = started.elapsed().as_millis() as u64;
 
         let master = match gql
-            .fetch_usher_master_playlist(&manifest, &clean_channel, &tok, settings.low_latency)
+            .fetch_usher_master_playlist(&manifest, &clean_channel, &tok, settings.low_latency, None)
             .await
         {
             Ok(m) => m,

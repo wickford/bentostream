@@ -1,14 +1,14 @@
 {
   "schema_version": 1,
-  "version": "2026.12.30.1",
-  "updated_at": "2026-12-30T21:15:00Z",
+  "version": "2027.01.01.1",
+  "updated_at": "2027-01-01T09:26:00Z",
   "default_strategy": "auto_failover",
   "gql": {
     "endpoint": "https://gql.twitch.tv/gql",
-    "usher_base": "https://usher.ttvnw.net/api/channel/hls",
+    "usher_base": "https://usher.ttvnw.net/api/v2/channel/hls",
     "client_id": "kimne78kx3ncx6brgo4mv6wki5h1ko",
     "player_version": "1.28.0",
-    "supported_codecs": "av1,h265,h264",
+    "supported_codecs": "h264",
     "primary_profiles": [
       {
         "name": "embed_web",

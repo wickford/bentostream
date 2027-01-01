@@ -20,6 +20,7 @@ pub struct PlaybackToken {
     pub adblock: Option<bool>,
     pub is_forbidden: bool,
     pub forbidden_reason: Option<String>,
+    pub restricted_bitrates: Vec<String>,
     pub profile_name: String,
 }
 
@@ -394,12 +395,34 @@ impl TwitchGqlClient {
             .to_string();
 
         #[derive(Deserialize)]
+        struct InnerChansub {
+            #[serde(default)]
+            restricted_bitrates: Vec<String>,
+        }
+
+        #[derive(Deserialize)]
         struct InnerTokenFlags {
             hide_ads: Option<bool>,
             adblock: Option<bool>,
+            chansub: Option<InnerChansub>,
         }
 
         let inner: Option<InnerTokenFlags> = serde_json::from_str(&value).ok();
+        let restricted_bitrates = inner
+            .as_ref()
+            .and_then(|f| f.chansub.as_ref())
+            .map(|c| {
+                c.restricted_bitrates
+                    .iter()
+                    .filter(|n| {
+                        let lower = n.to_lowercase();
+                        !lower.ends_with("archives") && lower != "live" && lower != "chunked"
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let is_forbidden = token_node
             .pointer("/authorization/isForbidden")
             .and_then(|v| v.as_bool())
@@ -416,6 +439,7 @@ impl TwitchGqlClient {
             adblock: inner.as_ref().and_then(|f| f.adblock),
             is_forbidden,
             forbidden_reason,
+            restricted_bitrates,
             profile_name: profile.name.clone(),
         })
     }
@@ -426,49 +450,91 @@ impl TwitchGqlClient {
         channel: &str,
         token: &PlaybackToken,
         low_latency: bool,
+        codecs_override: Option<&str>,
     ) -> Result<String> {
         let p_rand: u32 = rand::thread_rng().gen_range(1_000_000..9_999_999);
         let session_id = uuid::Uuid::new_v4().simple().to_string();
+        let codecs = sanitize_codecs(codecs_override, &manifest.gql.supported_codecs);
         let base = format!(
             "{}/{}.m3u8",
             manifest.gql.usher_base.trim_end_matches('/'),
             channel.to_lowercase()
         );
 
-        let mut url = url::Url::parse(&base)?;
-        url.query_pairs_mut()
-            .append_pair("acmb", "e30=")
-            .append_pair("allow_source", "true")
-            .append_pair("fast_bread", if low_latency { "true" } else { "false" })
-            .append_pair("p", &p_rand.to_string())
-            .append_pair("play_session_id", &session_id)
-            .append_pair("player_backend", "mediaplayer")
-            .append_pair("playlist_include_framerate", "true")
-            .append_pair("reassignments_supported", "true")
-            .append_pair("sig", &token.signature)
-            .append_pair("supported_codecs", &manifest.gql.supported_codecs)
-            .append_pair("token", &token.value)
-            .append_pair("cdm", "wv")
-            .append_pair("player_version", &manifest.gql.player_version);
+        let build_usher_url = |base_url: &str| -> Result<url::Url> {
+            let mut url = url::Url::parse(base_url)?;
+            url.query_pairs_mut()
+                .append_pair("acmb", "e30=")
+                .append_pair("allow_source", "true")
+                .append_pair("allow_audio_only", "true")
+                .append_pair("fast_bread", if low_latency { "true" } else { "false" })
+                .append_pair("multigroup_video", "true")
+                .append_pair("p", &p_rand.to_string())
+                .append_pair("platform", "web")
+                .append_pair("play_session_id", &session_id)
+                .append_pair("player_backend", "mediaplayer")
+                .append_pair("playlist_include_framerate", "true")
+                .append_pair("reassignments_supported", "true")
+                .append_pair("sig", &token.signature)
+                .append_pair("supported_codecs", &codecs)
+                .append_pair("token", &token.value)
+                .append_pair("cdm", "wv")
+                .append_pair("player_version", &manifest.gql.player_version);
+            Ok(url)
+        };
 
+        let url = build_usher_url(&base)?;
         let resp = self
             .http
             .get(url)
             .header("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, */*")
+            .header("Referer", "https://player.twitch.tv")
+            .header("Origin", "https://player.twitch.tv")
             .send()
             .await
             .context("failed to contact Twitch Usher HLS endpoint")?;
 
         let status = resp.status();
         let text = resp.text().await?;
-        if !status.is_success() {
+        if status.is_success() {
+            return Ok(text);
+        }
+
+        // If a v2 Usher URL ever returns 404/5xx transiently while channel may exist on v1, try v1 once
+        if base.contains("/api/v2/channel/hls") && status.as_u16() == 404 {
+            let v1_base = base.replace("/api/v2/channel/hls", "/api/channel/hls");
+            if let Ok(v1_url) = build_usher_url(&v1_base) {
+                if let Ok(v1_resp) = self
+                    .http
+                    .get(v1_url)
+                    .header("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, */*")
+                    .header("Referer", "https://player.twitch.tv")
+                    .header("Origin", "https://player.twitch.tv")
+                    .send()
+                    .await
+                {
+                    if v1_resp.status().is_success() {
+                        if let Ok(v1_text) = v1_resp.text().await {
+                            return Ok(v1_text);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(detail) = parse_usher_error_detail(&text) {
             return Err(anyhow!(
-                "Usher returned HTTP {} for '{}' (channel may be offline)",
-                status,
-                channel
+                "Twitch stream '{}' unavailable: {}",
+                channel,
+                detail
             ));
         }
-        Ok(text)
+
+        Err(anyhow!(
+            "Usher returned HTTP {} for '{}' (channel may be offline)",
+            status,
+            channel
+        ))
     }
 
     pub async fn fetch_channel_points_info(
@@ -891,12 +957,14 @@ impl TwitchGqlClient {
         })
     }
 
-    /// Fetches a clean, ad-free CloudFront HLS master playlist for a Twitch VOD.
+    /// Fetches a clean, ad-free CloudFront HLS master playlist for a Twitch VOD via Usher v2.
+    /// Intentionally omits third-party OAuth tokens because Twitch's private GQL client ID
+    /// rejects third-party OAuth tokens with HTTP 401.
     pub async fn fetch_vod_master_playlist(
         &self,
         manifest: &AdblockManifest,
         vod_id: &str,
-        oauth_token: Option<&str>,
+        codecs_override: Option<&str>,
     ) -> Result<String> {
         let clean_id = vod_id.trim();
         if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
@@ -921,12 +989,7 @@ impl TwitchGqlClient {
         });
 
         let data = self
-            .post_gql(
-                &manifest.gql.endpoint,
-                &manifest.gql.client_id,
-                oauth_token,
-                &body,
-            )
+            .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body)
             .await?;
 
         let tok = data
@@ -944,19 +1007,28 @@ impl TwitchGqlClient {
             .ok_or_else(|| anyhow!("missing VOD playback token signature"))?;
 
         let p_rand: u32 = rand::thread_rng().gen_range(1_000_000..9_999_999);
-        let mut url = url::Url::parse(&format!("https://usher.ttvnw.net/vod/{}.m3u8", clean_id))?;
-        url.query_pairs_mut()
-            .append_pair("allow_source", "true")
-            .append_pair("allow_audio_only", "true")
-            .append_pair("nauthsig", signature)
-            .append_pair("nauth", value)
-            .append_pair("p", &p_rand.to_string())
-            .append_pair("player_backend", "mediaplayer")
-            .append_pair("playlist_include_framerate", "true");
+        let codecs = sanitize_codecs(codecs_override, &manifest.gql.supported_codecs);
 
+        let build_vod_url = |base_url: &str| -> Result<url::Url> {
+            let mut url = url::Url::parse(base_url)?;
+            url.query_pairs_mut()
+                .append_pair("allow_source", "true")
+                .append_pair("allow_audio_only", "true")
+                .append_pair("multigroup_video", "true")
+                .append_pair("nauthsig", signature)
+                .append_pair("nauth", value)
+                .append_pair("p", &p_rand.to_string())
+                .append_pair("platform", "web")
+                .append_pair("player_backend", "mediaplayer")
+                .append_pair("playlist_include_framerate", "true")
+                .append_pair("supported_codecs", &codecs);
+            Ok(url)
+        };
+
+        let v2_url = build_vod_url(&format!("https://usher.ttvnw.net/vod/v2/{}.m3u8", clean_id))?;
         let resp = self
             .http
-            .get(url)
+            .get(v2_url)
             .header("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, */*")
             .send()
             .await
@@ -964,13 +1036,37 @@ impl TwitchGqlClient {
 
         let status = resp.status();
         let text = resp.text().await?;
-        if !status.is_success() {
-            return Err(anyhow!(
-                "Twitch VOD playlist unavailable (HTTP {} — may be subscriber-only or deleted)",
-                status
-            ));
+        if status.is_success() {
+            return Ok(text);
         }
-        Ok(text)
+
+        // Fallback to v1 VOD endpoint if v2 ever returns 404
+        if status.as_u16() == 404 {
+            if let Ok(v1_url) = build_vod_url(&format!("https://usher.ttvnw.net/vod/{}.m3u8", clean_id)) {
+                if let Ok(v1_resp) = self
+                    .http
+                    .get(v1_url)
+                    .header("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, */*")
+                    .send()
+                    .await
+                {
+                    if v1_resp.status().is_success() {
+                        if let Ok(v1_text) = v1_resp.text().await {
+                            return Ok(v1_text);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(detail) = parse_usher_error_detail(&text) {
+            return Err(anyhow!("Twitch VOD unavailable: {}", detail));
+        }
+
+        Err(anyhow!(
+            "Twitch VOD playlist unavailable (HTTP {} — may be subscriber-only or deleted)",
+            status
+        ))
     }
 
     /// Fetches recent IRCv3 chat history from the public `recent-messages.robotty.de`
@@ -1027,6 +1123,52 @@ impl TwitchGqlClient {
     }
 }
 
+/// Filters a comma-separated codec preference list down to valid Twitch Usher codec tokens
+/// (`h264`, `h265`, `av1`), preserving order and always ensuring `h264` fallback.
+pub fn sanitize_codecs(override_raw: Option<&str>, fallback: &str) -> String {
+    let source = override_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback);
+    let mut out: Vec<&'static str> = Vec::new();
+    for part in source.split(',') {
+        let token = match part.trim().to_lowercase().as_str() {
+            "h264" | "avc" | "avc1" => Some("h264"),
+            "h265" | "hevc" | "hev1" | "hvc1" => Some("h265"),
+            "av1" | "av01" => Some("av1"),
+            _ => None,
+        };
+        if let Some(c) = token {
+            if !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    if !out.contains(&"h264") {
+        out.push("h264");
+    }
+    out.join(",")
+}
+
+/// Parses Twitch Usher JSON error payloads such as `[{"type":"error","error":"..."}]`.
+pub fn parse_usher_error_detail(body: &str) -> Option<String> {
+    let parsed: Value = serde_json::from_str(body.trim()).ok()?;
+    let arr = parsed.as_array()?;
+    for item in arr {
+        if item.get("type").and_then(|v| v.as_str()) == Some("error") {
+            if let Some(msg) = item
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(msg.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn parse_user_node(u: &Value) -> ChannelStatus {
     let login = u.get("login").and_then(|v| v.as_str()).unwrap_or_default();
     let stream_node = u.get("stream").filter(|v| !v.is_null());
@@ -1069,5 +1211,28 @@ fn parse_user_node(u: &Value) -> ChannelStatus {
             .map(|x| x.to_string()),
         is_live: stream.is_some(),
         stream,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitizes_codec_preferences_and_always_keeps_h264() {
+        assert_eq!(sanitize_codecs(Some("av1, h265, invalid, h264"), "h264"), "av1,h265,h264");
+        assert_eq!(sanitize_codecs(Some("hevc"), "h264"), "h265,h264");
+        assert_eq!(sanitize_codecs(None, "h264"), "h264");
+        assert_eq!(sanitize_codecs(Some("bogus"), "h264"), "h264");
+    }
+
+    #[test]
+    fn parses_usher_json_error_responses() {
+        let body = r#"[{"type":"error","error":"This channel is geo-blocked in your region"}]"#;
+        assert_eq!(
+            parse_usher_error_detail(body).as_deref(),
+            Some("This channel is geo-blocked in your region")
+        );
+        assert_eq!(parse_usher_error_detail("not json"), None);
     }
 }

@@ -15,6 +15,7 @@ import type {
   WatchHeartbeatChannelReq,
   WatchTrackerSnapshot,
 } from "../types";
+import { detectSupportedTwitchCodecs } from "../utils/codecs";
 
 declare global {
   interface Window {
@@ -52,13 +53,17 @@ export async function resolveApiBase(): Promise<string> {
 
 export async function getHlsMasterUrl(channel: string, cacheBust?: number): Promise<string> {
   const base = await resolveApiBase();
-  const suffix = cacheBust ? `?t=${cacheBust}` : "";
-  return `${base}/api/hls/${encodeURIComponent(channel.toLowerCase())}/master.m3u8${suffix}`;
+  const params = new URLSearchParams();
+  params.set("codecs", detectSupportedTwitchCodecs());
+  if (cacheBust) params.set("t", String(cacheBust));
+  return `${base}/api/hls/${encodeURIComponent(channel.toLowerCase())}/master.m3u8?${params.toString()}`;
 }
 
 export async function getVodMasterUrl(vodId: string): Promise<string> {
   const base = await resolveApiBase();
-  return `${base}/api/hls/vod/${encodeURIComponent(vodId)}/master.m3u8`;
+  const params = new URLSearchParams();
+  params.set("codecs", detectSupportedTwitchCodecs());
+  return `${base}/api/hls/vod/${encodeURIComponent(vodId)}/master.m3u8?${params.toString()}`;
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
