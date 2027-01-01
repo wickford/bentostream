@@ -134,21 +134,44 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
                   patch({ live_notifications_enabled: !settings.live_notifications_enabled })
                 }
               />
-              <span>Notify when tracked streamers go live (skips already-live channels on startup)</span>
+              <span>
+                Notify instantly when tracked streamers go live via real-time PubSub (skips
+                already-live channels on startup)
+              </span>
+            </label>
+
+            <label className="points-toggle-row">
+              <input
+                type="checkbox"
+                checked={settings.mention_notifications_enabled}
+                disabled={saving}
+                onChange={() =>
+                  patch({
+                    mention_notifications_enabled: !settings.mention_notifications_enabled,
+                  })
+                }
+              />
+              <span>
+                Alert when someone <code>@mentions</code> you in an unfocused Bento stream chat or
+                while BentoStream is in the background
+              </span>
             </label>
 
             <label className="points-toggle-row">
               <input
                 type="checkbox"
                 checked={settings.live_notifications_sound}
-                disabled={saving || !settings.live_notifications_enabled}
+                disabled={
+                  saving ||
+                  (!settings.live_notifications_enabled && !settings.mention_notifications_enabled)
+                }
                 onChange={() =>
                   patch({ live_notifications_sound: !settings.live_notifications_sound })
                 }
               />
               <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                 <Volume2 size={12} color="var(--ink-muted)" />
-                Play a gentle two-tone chime on live alerts
+                Play a gentle two-tone chime on live &amp; mention alerts
               </span>
             </label>
 
@@ -216,7 +239,7 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
                 <Radio size={14} color="var(--accent-amber)" />
                 Auto-Switch &amp; Outgoing Raid Follow
               </span>
-              <span className="meta-chip mono">8s Countdown</span>
+              <span className="meta-chip mono">Real-Time PubSub · 8s</span>
             </div>
 
             <label className="points-toggle-row">
@@ -227,8 +250,8 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
                 onChange={() => patch({ auto_follow_raids: !settings.auto_follow_raids })}
               />
               <span>
-                Follow outgoing Twitch raids automatically (listens live to{" "}
-                <code>raid.&lt;channel&gt;</code> with an 8s cancellable countdown)
+                Follow outgoing Twitch raids automatically &amp; send <code>JoinRaid</code> for the{" "}
+                <strong>+250</strong> Raid Channel Points bonus (when Web Session is connected)
               </span>
             </label>
 
@@ -242,8 +265,8 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
                 }
               />
               <span>
-                Auto-switch to the top live streamer in the same folder (or tracked list) when the
-                current stream ends
+                Auto-switch instantly on <code>stream-down</code> to the top live streamer in the
+                same folder (or tracked list) when the current stream ends
               </span>
             </label>
           </div>

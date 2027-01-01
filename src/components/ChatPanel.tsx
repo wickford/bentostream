@@ -24,13 +24,16 @@ import {
   type ChatReplyTarget,
   type RoomState,
 } from "../api/twitchChat";
+import type { ChannelPrediction, UserPredictionBet } from "../api/twitchPubSub";
 import type {
   ChannelPointsInfo,
   EmoteBundle,
   EmoteItem,
   PublicAuthSession,
+  PublicWebAuthSession,
   WatchSessionStatus,
 } from "../types";
+import { PredictionWidget } from "./PredictionWidget";
 
 interface ChatPanelProps {
   visible: boolean;
@@ -40,16 +43,23 @@ interface ChatPanelProps {
   isOfflineChannel?: boolean;
   chatBackfillEnabled?: boolean;
   authSession: PublicAuthSession | null;
+  webAuth?: PublicWebAuthSession | null;
   preferNativeChat: boolean;
   channelPoints?: ChannelPointsInfo | null;
   watchSession?: WatchSessionStatus | null;
   watchTrackingEnabled?: boolean;
+  activePrediction?: ChannelPrediction | null;
+  userPredictionBet?: UserPredictionBet | null;
+  liveChannelBalance?: number | null;
   onToggleChatMode: () => void;
   onCloseChat: () => void;
   onOpenAuth: () => void;
   onOpenPointsDrawer?: () => void;
   onOpenFirstPartyRewards?: () => void;
   onSessionUpdate?: (session: PublicAuthSession | null) => void;
+  onPredictionPlaced?: (bet: UserPredictionBet) => void;
+  onDismissPrediction?: (eventId: string) => void;
+  onBackgroundMention?: (event: { channel: string; message: ChatMessage }) => void;
 }
 
 interface SelectedUserCard {
@@ -79,16 +89,23 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   isOfflineChannel = false,
   chatBackfillEnabled = true,
   authSession,
+  webAuth = null,
   preferNativeChat,
   channelPoints,
   watchSession,
   watchTrackingEnabled = true,
+  activePrediction = null,
+  userPredictionBet = null,
+  liveChannelBalance = null,
   onToggleChatMode,
   onCloseChat,
   onOpenAuth,
   onOpenPointsDrawer,
   onOpenFirstPartyRewards,
   onSessionUpdate,
+  onPredictionPlaced,
+  onDismissPrediction,
+  onBackgroundMention,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [roomState, setRoomState] = useState<RoomState>(() => emptyRoomState());
@@ -117,6 +134,8 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const inputRef = useRef<HTMLInputElement | null>(null);
   const onSessionUpdateRef = useRef(onSessionUpdate);
   onSessionUpdateRef.current = onSessionUpdate;
+  const onBackgroundMentionRef = useRef(onBackgroundMention);
+  onBackgroundMentionRef.current = onBackgroundMention;
 
   const activeChannelsKey = useMemo(
     () => activeChannels.map((c) => c.trim().toLowerCase()).filter(Boolean).join(","),
@@ -330,6 +349,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         if (cancelled) return;
         setRoomState(nextRoom);
       },
+      onBackgroundMention: (ev) => {
+        if (!cancelled) onBackgroundMentionRef.current?.(ev);
+      },
       onAuthFailed: async () => {
         if (cancelled) return;
         if (!attemptedRefresh) {
@@ -372,6 +394,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       }
     };
   }, [preferNativeChat]);
+
+  // Keep mention login synced even if only OAuth or Web Session is signed in
+  useEffect(() => {
+    hubRef.current?.setMentionLogin(authSession?.login ?? webAuth?.login ?? null);
+  }, [preferNativeChat, authSession?.login, webAuth?.login]);
 
   // Sync Twitch OAuth credentials into the shared hub without wiping buffered messages
   useEffect(() => {
@@ -685,6 +712,19 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             </div>
           )}
 
+          {activePrediction && !isOfflineChannel && (
+            <PredictionWidget
+              prediction={activePrediction}
+              userBet={userPredictionBet}
+              pointsName={pointsName}
+              liveBalance={liveChannelBalance}
+              webAuth={webAuth}
+              onPredictionPlaced={(bet) => onPredictionPlaced?.(bet)}
+              onOpenAuth={onOpenAuth}
+              onDismiss={(eventId) => onDismissPrediction?.(eventId)}
+            />
+          )}
+
           <div ref={listRef} className="chat-messages" onScroll={handleScroll}>
             {messages.map((msg) => {
               const showDividerAfter = Boolean(
@@ -890,8 +930,9 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   <Coins size={13} color="var(--accent-amber)" />
                 )}
                 <span className="chat-points-label">
-                  {pointsName}
-                  {activeRewardsCount > 0 ? ` (${activeRewardsCount})` : ""}
+                  {liveChannelBalance !== null
+                    ? `${liveChannelBalance.toLocaleString()} ${pointsName}`
+                    : `${pointsName}${activeRewardsCount > 0 ? ` (${activeRewardsCount})` : ""}`}
                 </span>
                 {watchSession ? (
                   <span

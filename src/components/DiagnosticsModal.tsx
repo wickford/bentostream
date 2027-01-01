@@ -336,9 +336,43 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
               locally with matching <code>Device-Id</code> &amp; <code>User-Agent</code>.
             </div>
             {integrityStatus?.has_token && (
-              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", fontFamily: "var(--font-mono)" }}>
-                Device-Id: {integrityStatus.device_id_prefix ?? "—"} · Valid:{" "}
-                {integrityStatus.valid ? "YES" : "EXPIRED"}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  flexWrap: "wrap",
+                  fontSize: 11.5,
+                  color: "var(--ink-muted)",
+                  fontFamily: "var(--font-mono)",
+                }}
+              >
+                <span>
+                  Device-Id: {integrityStatus.device_id_prefix ?? "—"} · Valid:{" "}
+                  {integrityStatus.valid ? "YES" : "EXPIRED"}
+                </span>
+                <span
+                  className={`meta-chip mono ${
+                    integrityStatus.is_bad_bot === false
+                      ? "matcha"
+                      : integrityStatus.is_bad_bot === true
+                        ? "vermilion"
+                        : ""
+                  }`}
+                  title={integrityStatus.bot_check_detail ?? "Decoded Client-Integrity bot claim"}
+                >
+                  {integrityStatus.is_bad_bot === false
+                    ? "Bot Check: Clean"
+                    : integrityStatus.is_bad_bot === true
+                      ? "Flagged: is_bad_bot=true"
+                      : "Bot Check: Unparsed"}
+                </span>
+              </div>
+            )}
+            {integrityStatus?.has_token && integrityStatus.is_bad_bot === true && (
+              <div className="notice-banner error">
+                Twitch flagged this Client-Integrity token with <code>is_bad_bot=true</code>. Click{" "}
+                <strong>Mint Integrity Token Now</strong> to refresh via hidden WebView.
               </div>
             )}
             {integrityMsg && <div className="notice-banner success">{integrityMsg}</div>}

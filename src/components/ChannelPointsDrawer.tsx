@@ -6,9 +6,11 @@ import {
   Flame,
   Gift,
   Play,
+  Radio,
   RefreshCw,
   Search,
   Sparkles,
+  Target,
   Trophy,
   X,
 } from "lucide-react";
@@ -21,9 +23,11 @@ import {
 import type {
   AppSettings,
   ChannelPointsInfo,
+  CommunityGoalItem,
   PointsLeaderboardResponse,
   PublicAuthSession,
   PublicWebAuthSession,
+  SessionPointsEarnings,
   WatchTrackerSnapshot,
 } from "../types";
 
@@ -37,6 +41,9 @@ interface ChannelPointsDrawerProps {
   webAuth: PublicWebAuthSession | null;
   settings: AppSettings;
   activeChannels: string[];
+  sessionEarnings?: SessionPointsEarnings;
+  liveCommunityGoals?: CommunityGoalItem[];
+  onGoalContributed?: (channelId: string, goalId: string, amount: number) => void;
   onClose: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onOpenFirstPartyRewards: (channel: string) => Promise<void>;
@@ -52,6 +59,31 @@ const STREAK_TIERS = [
   { streams: "4 streams", bonus: "+400" },
   { streams: "5+ streams", bonus: "+450" },
 ];
+
+function formatReasonLabel(code: string): string {
+  switch (code.toUpperCase()) {
+    case "WATCH":
+      return "Watch";
+    case "CLAIM":
+      return "Bonus Orbs";
+    case "WATCH_STREAK":
+      return "Watch Streak";
+    case "RAID":
+      return "Raids";
+    case "PREDICTION":
+      return "Predictions";
+    case "COMMUNITY_GOAL":
+      return "Goals";
+    case "CHEER":
+      return "Cheer";
+    default:
+      return code
+        .toLowerCase()
+        .split("_")
+        .map((w) => (w ? w[0].toUpperCase() + w.slice(1) : ""))
+        .join(" ");
+  }
+}
 
 function formatAutomaticRewardType(raw: string): string {
   switch (raw) {
@@ -91,6 +123,9 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
   webAuth,
   settings,
   activeChannels,
+  sessionEarnings,
+  liveCommunityGoals,
+  onGoalContributed,
   onClose,
   onSaveSettings,
   onOpenFirstPartyRewards,
@@ -107,9 +142,39 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
   const [loadingLeaderboard, setLoadingLeaderboard] = useState(false);
   const [claimingOrbs, setClaimingOrbs] = useState(false);
   const [claimFeedback, setClaimFeedback] = useState<string | null>(null);
+  const [goalAmounts, setGoalAmounts] = useState<Record<string, string>>({});
+  const [contributingGoalId, setContributingGoalId] = useState<string | null>(null);
 
   const normChannel = channel.toLowerCase();
   const isAuthed = Boolean(authSession && !authSession.needs_reauth);
+
+  const mergedGoals = useMemo(() => {
+    const byId = new Map<string, CommunityGoalItem>();
+    for (const g of channelPoints?.community_goals ?? []) {
+      byId.set(g.id, g);
+    }
+    for (const g of liveCommunityGoals ?? []) {
+      byId.set(g.id, g);
+    }
+    return Array.from(byId.values()).filter(
+      (g) => g.status !== "ARCHIVED" && g.status !== "DELETED"
+    );
+  }, [channelPoints?.community_goals, liveCommunityGoals]);
+
+  const focusedLiveBalance = useMemo(() => {
+    const cid = channelPoints?.channel_id;
+    if (!cid || !sessionEarnings) return null;
+    return cid in sessionEarnings.liveBalancesByChannelId
+      ? sessionEarnings.liveBalancesByChannelId[cid]
+      : null;
+  }, [channelPoints?.channel_id, sessionEarnings]);
+
+  const reasonEntries = useMemo(() => {
+    if (!sessionEarnings) return [];
+    return Object.entries(sessionEarnings.byReason)
+      .filter(([, pts]) => pts > 0)
+      .sort((a, b) => b[1] - a[1]);
+  }, [sessionEarnings]);
 
   const currentSession = useMemo(
     () => watchSnapshot?.sessions.find((s) => s.login === normChannel) ?? null,
@@ -188,13 +253,39 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
   };
 
   const handleToggleSetting = async (
-    key: "watch_streak_tracking" | "auto_sync_rewards_panel" | "auto_claim_channel_points"
+    key:
+      | "watch_streak_tracking"
+      | "auto_sync_rewards_panel"
+      | "auto_claim_channel_points"
+      | "auto_claim_moments"
   ) => {
     setSavingToggle(true);
     try {
       await onSaveSettings({ ...settings, [key]: !settings[key] });
     } finally {
       setSavingToggle(false);
+    }
+  };
+
+  const handleContributeGoal = async (goal: CommunityGoalItem, explicitAmount?: number) => {
+    if (!webAuth?.connected || !channelPoints?.channel_id) return;
+    const raw = explicitAmount ?? Math.floor(Number(goalAmounts[goal.id] ?? "100") || 0);
+    if (raw <= 0) {
+      setClaimFeedback("Enter a contribution amount greater than 0.");
+      return;
+    }
+    setContributingGoalId(goal.id);
+    setClaimFeedback(null);
+    try {
+      const res = await api.contributeCommunityGoal(channelPoints.channel_id, goal.id, raw);
+      setClaimFeedback(res.message);
+      if (res.contributed) {
+        onGoalContributed?.(channelPoints.channel_id, goal.id, raw);
+      }
+    } catch (err) {
+      setClaimFeedback(err instanceof Error ? err.message : "Failed to contribute to goal");
+    } finally {
+      setContributingGoalId(null);
     }
   };
 
@@ -541,8 +632,21 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
                   onChange={() => handleToggleSetting("auto_claim_channel_points")}
                 />
                 <span>
-                  Auto-claim +50 Channel Points bonus orbs in the background while watching
+                  Auto-claim +50 Channel Points bonus orbs instantly via PubSub while watching
                   {webAuth?.connected ? " (active)" : " (requires First-Party Web Session)"}
+                </span>
+              </label>
+
+              <label className="points-toggle-row">
+                <input
+                  type="checkbox"
+                  checked={settings.auto_claim_moments}
+                  disabled={savingToggle}
+                  onChange={() => handleToggleSetting("auto_claim_moments")}
+                />
+                <span>
+                  Auto-claim Twitch Channel Moments badges when active
+                  {webAuth?.connected ? " (PubSub)" : " (requires First-Party Web Session)"}
                 </span>
               </label>
 
@@ -559,6 +663,163 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
               </label>
             </div>
           </div>
+
+          {/* Real-Time PubSub Session Earnings Breakdown */}
+          {webAuth?.connected && sessionEarnings && (
+            <div className="panel-section">
+              <div className="panel-section-title">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Radio size={14} color="var(--accent-matcha)" />
+                  Real-Time Session Points Ledger
+                </span>
+                <span
+                  className={`meta-chip mono ${
+                    sessionEarnings.pubsubConnected ? "matcha" : "amber"
+                  }`}
+                >
+                  {sessionEarnings.pubsubConnected ? "PubSub Live" : "Polling Fallback"}
+                </span>
+              </div>
+              <div className="points-telemetry-row">
+                <div className="points-stat-tile">
+                  <span className="points-stat-label">Live Balance ({displayName})</span>
+                  <span className="points-stat-value mono">
+                    {focusedLiveBalance !== null
+                      ? `${focusedLiveBalance.toLocaleString()} ${pointsName}`
+                      : "Waiting for next gain…"}
+                  </span>
+                </div>
+                <div className="points-stat-tile">
+                  <span className="points-stat-label">Earned This Session</span>
+                  <span className="points-stat-value mono" style={{ color: "var(--accent-matcha)" }}>
+                    +{sessionEarnings.totalEarned.toLocaleString()} pts
+                  </span>
+                </div>
+                <div className="points-stat-tile">
+                  <span className="points-stat-label">Raids &amp; Moments</span>
+                  <span className="points-stat-value mono">
+                    {sessionEarnings.raidsJoined} raids · {sessionEarnings.momentsClaimed} moments
+                  </span>
+                </div>
+              </div>
+              {reasonEntries.length > 0 && (
+                <div className="points-reason-pills">
+                  {reasonEntries.map(([code, pts]) => (
+                    <span key={code} className="meta-chip mono">
+                      {formatReasonLabel(code)}: +{pts.toLocaleString()}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Active Community Goals (live via community-points-channel-v1 + initial GQL) */}
+          {mergedGoals.length > 0 && (
+            <div className="panel-section">
+              <div className="panel-section-title">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Target size={14} color="var(--accent-cobalt)" />
+                  Active Community Goals ({mergedGoals.length})
+                </span>
+                <span className="meta-chip mono">Live Progress</span>
+              </div>
+              <div className="community-goals-list">
+                {mergedGoals.map((goal) => {
+                  const pct =
+                    goal.amount_needed > 0
+                      ? Math.min(100, Math.round((goal.points_contributed / goal.amount_needed) * 100))
+                      : 0;
+                  const remaining = Math.max(0, goal.amount_needed - goal.points_contributed);
+                  const customAmt = goalAmounts[goal.id] ?? "100";
+                  const canContribute =
+                    Boolean(webAuth?.connected) &&
+                    goal.is_in_stock &&
+                    goal.status === "STARTED" &&
+                    remaining > 0;
+                  return (
+                    <div key={goal.id} className="community-goal-card">
+                      <div className="community-goal-head">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="community-goal-title">{goal.title}</div>
+                          {goal.description && (
+                            <div className="community-goal-desc">{goal.description}</div>
+                          )}
+                        </div>
+                        <span
+                          className={`meta-chip mono ${
+                            goal.status === "FULFILLED" ? "matcha" : "amber"
+                          }`}
+                        >
+                          {pct}%
+                        </span>
+                      </div>
+                      <div className="points-progress-track">
+                        <div
+                          className="points-progress-fill eligible"
+                          style={{
+                            width: `${pct}%`,
+                            backgroundColor: goal.background_color || undefined,
+                          }}
+                        />
+                      </div>
+                      <div className="community-goal-meta mono">
+                        <span>
+                          {goal.points_contributed.toLocaleString()} /{" "}
+                          {goal.amount_needed.toLocaleString()} {pointsName}
+                        </span>
+                        {goal.per_stream_user_maximum_contribution > 0 && (
+                          <span>
+                            Max {goal.per_stream_user_maximum_contribution.toLocaleString()}/stream
+                          </span>
+                        )}
+                      </div>
+                      {canContribute ? (
+                        <div className="community-goal-actions">
+                          {[100, 500].map((amt) => (
+                            <button
+                              key={amt}
+                              type="button"
+                              className="pill-btn"
+                              style={{ height: 24, fontSize: 11, padding: "0 8px" }}
+                              disabled={contributingGoalId !== null}
+                              onClick={() => handleContributeGoal(goal, amt)}
+                            >
+                              +{amt}
+                            </button>
+                          ))}
+                          <input
+                            type="number"
+                            min={1}
+                            max={Math.max(1, remaining)}
+                            className="community-goal-input mono"
+                            value={customAmt}
+                            onChange={(e) =>
+                              setGoalAmounts((prev) => ({ ...prev, [goal.id]: e.target.value }))
+                            }
+                            aria-label={`Points to contribute to ${goal.title}`}
+                          />
+                          <button
+                            type="button"
+                            className="pill-btn primary"
+                            style={{ height: 24, fontSize: 11, padding: "0 9px" }}
+                            disabled={contributingGoalId !== null}
+                            onClick={() => handleContributeGoal(goal)}
+                          >
+                            {contributingGoalId === goal.id ? "Sending…" : "Contribute"}
+                          </button>
+                        </div>
+                      ) : !webAuth?.connected && remaining > 0 ? (
+                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          Connect First-Party Web Session to contribute natively.
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
 
           {/* Section 2: First-Party Click-to-Claim Orbs & Redemptions Panel */}
           <div className="panel-section points-companion-card">

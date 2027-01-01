@@ -61,6 +61,8 @@ export interface AppSettings {
   auto_claim_channel_points: boolean;
   auto_claim_drops: boolean;
   prefetch_low_latency: boolean;
+  auto_claim_moments: boolean;
+  mention_notifications_enabled: boolean;
 }
 
 export interface PublicAuthSession {
@@ -116,6 +118,18 @@ export interface ChannelPointsAutomaticReward {
   is_enabled: boolean;
 }
 
+export interface CommunityGoalItem {
+  id: string;
+  title: string;
+  description?: string | null;
+  is_in_stock: boolean;
+  points_contributed: number;
+  amount_needed: number;
+  per_stream_user_maximum_contribution: number;
+  status: string;
+  background_color?: string | null;
+}
+
 export interface ChannelPointsInfo {
   channel_id: string;
   login: string;
@@ -124,6 +138,7 @@ export interface ChannelPointsInfo {
   image_url: string | null;
   custom_rewards: ChannelPointsCustomReward[];
   automatic_rewards: ChannelPointsAutomaticReward[];
+  community_goals?: CommunityGoalItem[];
 }
 
 export interface WatchHeartbeatChannelReq {
@@ -374,6 +389,8 @@ export interface PublicClientIntegrityStatus {
   remaining_seconds: number;
   device_id_prefix: string | null;
   obtained_at: string | null;
+  is_bad_bot?: boolean | null;
+  bot_check_detail?: string | null;
 }
 
 export interface ChannelPointsBalanceItem {
@@ -410,6 +427,13 @@ export interface AutoClaimPointsResponse {
   authenticated: boolean;
   checked: number;
   claimed: AutoClaimOrbEvent[];
+  session_orbs_claimed: number;
+  session_bonus_points: number;
+}
+
+export interface ClaimOrbByIdResponse {
+  claimed: boolean;
+  event: AutoClaimOrbEvent | null;
   session_orbs_claimed: number;
   session_bonus_points: number;
 }
@@ -473,4 +497,63 @@ export interface ClaimDropResult {
   status: string;
   claimed: boolean;
   message: string;
+}
+
+export interface PubSubCredentials {
+  authenticated: boolean;
+  user_id: string | null;
+  auth_token: string | null;
+}
+
+export interface JoinRaidResult {
+  raid_id: string;
+  joined: boolean;
+  message: string;
+}
+
+export interface MakePredictionResult {
+  event_id: string;
+  outcome_id: string;
+  points: number;
+  accepted: boolean;
+  error_code: string | null;
+  message: string;
+}
+
+export interface ClaimMomentResult {
+  moment_id: string;
+  claimed: boolean;
+  message: string;
+}
+
+export interface ContributeGoalResult {
+  channel_id: string;
+  goal_id: string;
+  amount: number;
+  contributed: boolean;
+  error_code: string | null;
+  message: string;
+}
+
+export interface ChannelAvailableDropItem {
+  id: string;
+  name: string;
+  game_name: string;
+  end_at: string;
+  details_url: string | null;
+}
+
+export interface ChannelAvailableDropsResponse {
+  channel_id: string;
+  drops_active: boolean;
+  campaigns: ChannelAvailableDropItem[];
+}
+
+export interface SessionPointsEarnings {
+  totalEarned: number;
+  byReason: Record<string, number>;
+  momentsClaimed: number;
+  raidsJoined: number;
+  liveBalancesByChannelId: Record<string, number>;
+  pubsubConnected: boolean;
 }

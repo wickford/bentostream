@@ -136,6 +136,10 @@ pub struct AppSettings {
     pub auto_claim_drops: bool,
     #[serde(default = "default_true")]
     pub prefetch_low_latency: bool,
+    #[serde(default = "default_true")]
+    pub auto_claim_moments: bool,
+    #[serde(default = "default_true")]
+    pub mention_notifications_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -165,6 +169,8 @@ impl Default for AppSettings {
             auto_claim_channel_points: true,
             auto_claim_drops: true,
             prefetch_low_latency: true,
+            auto_claim_moments: true,
+            mention_notifications_enabled: true,
         }
     }
 }
@@ -347,6 +353,21 @@ pub struct ChannelPointsAutomaticReward {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommunityGoalItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    pub is_in_stock: bool,
+    pub points_contributed: u64,
+    pub amount_needed: u64,
+    pub per_stream_user_maximum_contribution: u64,
+    pub status: String,
+    #[serde(default)]
+    pub background_color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelPointsInfo {
     pub channel_id: String,
     pub login: String,
@@ -355,6 +376,8 @@ pub struct ChannelPointsInfo {
     pub image_url: Option<String>,
     pub custom_rewards: Vec<ChannelPointsCustomReward>,
     pub automatic_rewards: Vec<ChannelPointsAutomaticReward>,
+    #[serde(default)]
+    pub community_goals: Vec<CommunityGoalItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -604,6 +627,115 @@ pub struct PublicClientIntegrityStatus {
     pub remaining_seconds: i64,
     pub device_id_prefix: Option<String>,
     pub obtained_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub is_bad_bot: Option<bool>,
+    #[serde(default)]
+    pub bot_check_detail: Option<String>,
+}
+
+/// Inspects a Twitch `Client-Integrity` token (PASETO `v4.public.<b64>` or JWT `hdr.payload.sig`)
+/// for the `is_bad_bot` claim without exposing or logging the raw token.
+pub fn inspect_integrity_bot_flag(token: &str) -> Option<bool> {
+    use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+    use base64::Engine;
+
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    // PASETO v4.public.<payload+sig> places payload in segment 2; standard JWT uses segment 1.
+    let candidates: Vec<&str> = match parts.len() {
+        n if n >= 3 => vec![parts[2], parts[1]],
+        2 => vec![parts[1], parts[0]],
+        _ => vec![trimmed],
+    };
+
+    for seg in candidates {
+        let clean_seg = seg.trim_end_matches('=');
+        let decoded = URL_SAFE_NO_PAD
+            .decode(clean_seg)
+            .or_else(|_| STANDARD_NO_PAD.decode(clean_seg))
+            .ok();
+        let Some(bytes) = decoded else {
+            continue;
+        };
+        let lossy = String::from_utf8_lossy(&bytes);
+        if let Some(flag) = extract_is_bad_bot_from_text(&lossy) {
+            return Some(flag);
+        }
+    }
+
+    None
+}
+
+fn extract_is_bad_bot_from_text(text: &str) -> Option<bool> {
+    // Try balanced JSON object extraction first (handles PASETO payloads with trailing binary Ed25519 signature).
+    if let Some(start) = text.find('{') {
+        let slice = &text[start..];
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut escape = false;
+        let mut end_idx = None;
+        for (i, ch) in slice.char_indices() {
+            if in_str {
+                if escape {
+                    escape = false;
+                } else if ch == '\\' {
+                    escape = true;
+                } else if ch == '"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_str = true,
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end_idx = Some(i + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end_idx {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&slice[..end]) {
+                if let Some(raw) = val.get("is_bad_bot") {
+                    if let Some(b) = raw.as_bool() {
+                        return Some(b);
+                    }
+                    if let Some(s) = raw.as_str() {
+                        let lower = s.trim().to_ascii_lowercase();
+                        if lower == "true" {
+                            return Some(true);
+                        }
+                        if lower == "false" {
+                            return Some(false);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback scan if JSON header was partially truncated
+    if let Some(pos) = text.find("\"is_bad_bot\"") {
+        let rest = &text[pos + "\"is_bad_bot\"".len()..];
+        let rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == ':');
+        let rest = rest.trim_start_matches('"');
+        if rest.starts_with("true") {
+            return Some(true);
+        }
+        if rest.starts_with("false") {
+            return Some(false);
+        }
+    }
+
+    None
 }
 
 impl PublicClientIntegrityStatus {
@@ -615,6 +747,8 @@ impl PublicClientIntegrityStatus {
             remaining_seconds: 0,
             device_id_prefix: None,
             obtained_at: None,
+            is_bad_bot: None,
+            bot_check_detail: None,
         }
     }
 }
@@ -628,6 +762,12 @@ impl From<&ClientIntegrityRecord> for PublicClientIntegrityStatus {
         } else {
             None
         };
+        let is_bad_bot = inspect_integrity_bot_flag(&r.token);
+        let bot_check_detail = Some(match is_bad_bot {
+            Some(false) => "Clean (is_bad_bot=false)".to_string(),
+            Some(true) => "Flagged by Twitch (is_bad_bot=true) — re-mint recommended".to_string(),
+            None => "Claim not present in token payload".to_string(),
+        });
         Self {
             has_token: !r.token.is_empty(),
             valid: r.is_fresh(),
@@ -635,6 +775,8 @@ impl From<&ClientIntegrityRecord> for PublicClientIntegrityStatus {
             remaining_seconds: r.remaining_seconds(),
             device_id_prefix: prefix,
             obtained_at: Some(r.obtained_at),
+            is_bad_bot,
+            bot_check_detail,
         }
     }
 }
@@ -746,4 +888,83 @@ pub struct ClaimDropResult {
     pub status: String,
     pub claimed: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinRaidResult {
+    pub raid_id: String,
+    pub joined: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MakePredictionResult {
+    pub event_id: String,
+    pub outcome_id: String,
+    pub points: u64,
+    pub accepted: bool,
+    pub error_code: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimMomentResult {
+    pub moment_id: String,
+    pub claimed: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContributeGoalResult {
+    pub channel_id: String,
+    pub goal_id: String,
+    pub amount: u64,
+    pub contributed: bool,
+    pub error_code: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelAvailableDropItem {
+    pub id: String,
+    pub name: String,
+    pub game_name: String,
+    pub end_at: String,
+    pub details_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelAvailableDropsResponse {
+    pub channel_id: String,
+    pub drops_active: bool,
+    pub campaigns: Vec<ChannelAvailableDropItem>,
+}
+
+#[cfg(test)]
+mod integrity_bot_tests {
+    use super::*;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+
+    #[test]
+    fn parses_paseto_v4_integrity_token_clean_and_flagged() {
+        let mut clean_bytes = br#"{"is_bad_bot":"false","exp":"2027-01-02T00:00:00Z"}"#.to_vec();
+        clean_bytes.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03]);
+        let clean_tok = format!("v4.public.{}", URL_SAFE_NO_PAD.encode(&clean_bytes));
+        assert_eq!(inspect_integrity_bot_flag(&clean_tok), Some(false));
+
+        let mut bad_bytes = br#"{"is_bad_bot":"true","ver":1}"#.to_vec();
+        bad_bytes.extend_from_slice(&[0xff, 0x00, 0xfe]);
+        let bad_tok = format!("v4.public.{}", URL_SAFE_NO_PAD.encode(&bad_bytes));
+        assert_eq!(inspect_integrity_bot_flag(&bad_tok), Some(true));
+    }
+
+    #[test]
+    fn parses_standard_jwt_boolean_bot_flag_and_handles_invalid() {
+        let hdr = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(br#"{"is_bad_bot":true,"sub":"123"}"#);
+        let jwt = format!("{}.{}.sigbytes", hdr, payload);
+        assert_eq!(inspect_integrity_bot_flag(&jwt), Some(true));
+        assert_eq!(inspect_integrity_bot_flag("not-a-valid-token"), None);
+    }
 }

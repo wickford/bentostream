@@ -254,11 +254,20 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/twitch/channel-points/{login}", get(channel_points_handler))
         .route("/api/twitch/archive/{login}", get(channel_archive_handler))
         .route("/api/twitch/recent-messages/{channel}", get(recent_messages_handler))
-        // Channel Points Leaderboard, Auto-Claim & Drops Tracker
+        // Channel Points Leaderboard, Auto-Claim, Predictions, Goals, Moments, Raids & Drops
         .route("/api/twitch/points/leaderboard", get(points_leaderboard_handler))
         .route("/api/twitch/points/auto-claim", post(points_auto_claim_handler))
+        .route("/api/twitch/points/claim-orb", post(points_claim_orb_handler))
+        .route("/api/twitch/raids/join", post(raids_join_handler))
+        .route("/api/twitch/predictions/bet", post(predictions_bet_handler))
+        .route("/api/twitch/moments/claim", post(moments_claim_handler))
+        .route("/api/twitch/goals/contribute", post(goals_contribute_handler))
         .route("/api/twitch/drops", get(drops_overview_handler))
         .route("/api/twitch/drops/claim", post(drops_claim_handler))
+        .route(
+            "/api/twitch/drops/channel/{channel_id}",
+            get(drops_channel_available_handler),
+        )
         // Client-Integrity (KPSDK) Token Cache
         .route(
             "/api/twitch/client-integrity",
@@ -280,6 +289,7 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
                 .delete(clear_web_auth_handler),
         )
         .route("/api/auth/irc-credentials", get(get_irc_credentials))
+        .route("/api/auth/pubsub-credentials", get(get_pubsub_credentials))
         .route("/api/auth/refresh", post(refresh_auth_handler))
         .route("/api/auth/device/start", post(start_device_auth))
         .route("/api/auth/device/poll", post(poll_device_auth))
@@ -981,6 +991,206 @@ async fn drops_claim_handler(
     }
 }
 
+#[derive(Deserialize)]
+struct ClaimOrbReq {
+    channel_id: String,
+    #[serde(default)]
+    login: String,
+    claim_id: String,
+}
+
+async fn points_claim_orb_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ClaimOrbReq>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .claim_orb_by_id(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &req.channel_id,
+            &req.login,
+            &req.claim_id,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(Some(ev)) => {
+            if !req.login.trim().is_empty() {
+                state.watch_tracker.acknowledge_orb_claimed(&req.login).await;
+            }
+            Json(json!({
+                "claimed": true,
+                "event": ev,
+                "session_orbs_claimed": state.drops_points.session_orbs_claimed(),
+                "session_bonus_points": state.drops_points.session_bonus_points(),
+            }))
+            .into_response()
+        }
+        Ok(None) => Json(json!({
+            "claimed": false,
+            "event": null,
+            "session_orbs_claimed": state.drops_points.session_orbs_claimed(),
+            "session_bonus_points": state.drops_points.session_bonus_points(),
+        }))
+        .into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct JoinRaidReq {
+    raid_id: String,
+}
+
+async fn raids_join_handler(
+    State(state): State<AppState>,
+    Json(req): Json<JoinRaidReq>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .join_raid(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &req.raid_id,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct MakePredictionReq {
+    event_id: String,
+    outcome_id: String,
+    points: u64,
+}
+
+async fn predictions_bet_handler(
+    State(state): State<AppState>,
+    Json(req): Json<MakePredictionReq>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .make_prediction(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &req.event_id,
+            &req.outcome_id,
+            req.points,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaimMomentReq {
+    moment_id: String,
+}
+
+async fn moments_claim_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ClaimMomentReq>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .claim_moment(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &req.moment_id,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContributeGoalReq {
+    channel_id: String,
+    goal_id: String,
+    amount: u64,
+}
+
+async fn goals_contribute_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ContributeGoalReq>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .contribute_community_goal(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &req.channel_id,
+            &req.goal_id,
+            req.amount,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn drops_channel_available_handler(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .fetch_channel_available_drops(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &channel_id,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
 // --- Watch Streak & Channel Points Watch-Time Tracking ---
 
 #[derive(Deserialize)]
@@ -1071,6 +1281,29 @@ async fn get_irc_credentials(State(state): State<AppState>) -> Json<IrcCreds> {
             expired: false,
             login: None,
             token: None,
+        }),
+    }
+}
+
+#[derive(Serialize)]
+struct PubSubCreds {
+    authenticated: bool,
+    user_id: Option<String>,
+    auth_token: Option<String>,
+}
+
+async fn get_pubsub_credentials(State(state): State<AppState>) -> Json<PubSubCreds> {
+    let guard = state.web_auth.read().await;
+    match guard.as_ref().filter(|w| !w.auth_token.is_empty()) {
+        Some(w) => Json(PubSubCreds {
+            authenticated: true,
+            user_id: Some(w.user_id.clone()),
+            auth_token: Some(w.auth_token.clone()),
+        }),
+        None => Json(PubSubCreds {
+            authenticated: false,
+            user_id: None,
+            auth_token: None,
         }),
     }
 }
@@ -1692,8 +1925,10 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 3. Client-Integrity save -> read -> delete lifecycle (never leaks raw token)
+        // 3. Client-Integrity save -> read -> delete lifecycle (decodes is_bad_bot, never leaks raw token)
         let exp = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let paseto_payload = URL_SAFE_NO_PAD.encode(br#"{"is_bad_bot":"false","v":1}SIGBYTES"#);
+        let paseto_tok = format!("v4.public.{}", paseto_payload);
         let resp = app
             .clone()
             .oneshot(
@@ -1702,8 +1937,8 @@ mod tests {
                     .uri("/api/twitch/client-integrity")
                     .header("content-type", "application/json")
                     .body(Body::from(format!(
-                        r#"{{"token":"v4.secret.tok","device_id":"1234567890abcdef","user_agent":"TestUA","expires_at_ms":{}}}"#,
-                        exp
+                        r#"{{"token":"{}","device_id":"1234567890abcdef","user_agent":"TestUA","expires_at_ms":{}}}"#,
+                        paseto_tok, exp
                     )))
                     .unwrap(),
             )
@@ -1715,7 +1950,8 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(bytes.to_vec()).unwrap();
         assert!(text.contains(r#""valid":true"#));
-        assert!(!text.contains("v4.secret.tok"));
+        assert!(text.contains(r#""is_bad_bot":false"#));
+        assert!(!text.contains(&paseto_tok));
 
         let resp = app
             .clone()
@@ -1730,7 +1966,7 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // 4. Points leaderboard & auto-claim respond cleanly when web auth is disconnected
+        // 4. Points leaderboard, PubSub creds, JoinRaid, Moments, Predictions & Goals respond cleanly when web auth is disconnected
         let resp = app
             .clone()
             .oneshot(
@@ -1742,6 +1978,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/pubsub-credentials")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ps_body = axum::body::to_bytes(resp.into_body(), 8 * 1024).await.unwrap();
+        assert!(String::from_utf8(ps_body.to_vec())
+            .unwrap()
+            .contains(r#""authenticated":false"#));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/twitch/raids/join")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"raid_id":"raid-test-1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/twitch/moments/claim")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"moment_id":"moment-test-1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/twitch/predictions/bet")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"event_id":"ev1","outcome_id":"o1","points":100}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/twitch/goals/contribute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"channel_id":"123","goal_id":"g1","amount":100}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let resp = app
             .oneshot(

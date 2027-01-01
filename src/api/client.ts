@@ -301,12 +301,41 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ channels }),
     }),
+  claimPointsOrbById: (channel_id: string, login: string, claim_id: string) =>
+    request<import("../types").ClaimOrbByIdResponse>("/api/twitch/points/claim-orb", {
+      method: "POST",
+      body: JSON.stringify({ channel_id, login, claim_id }),
+    }),
+  joinRaid: (raid_id: string) =>
+    request<import("../types").JoinRaidResult>("/api/twitch/raids/join", {
+      method: "POST",
+      body: JSON.stringify({ raid_id }),
+    }),
+  makePrediction: (event_id: string, outcome_id: string, points: number) =>
+    request<import("../types").MakePredictionResult>("/api/twitch/predictions/bet", {
+      method: "POST",
+      body: JSON.stringify({ event_id, outcome_id, points }),
+    }),
+  claimMoment: (moment_id: string) =>
+    request<import("../types").ClaimMomentResult>("/api/twitch/moments/claim", {
+      method: "POST",
+      body: JSON.stringify({ moment_id }),
+    }),
+  contributeCommunityGoal: (channel_id: string, goal_id: string, amount: number) =>
+    request<import("../types").ContributeGoalResult>("/api/twitch/goals/contribute", {
+      method: "POST",
+      body: JSON.stringify({ channel_id, goal_id, amount }),
+    }),
   getDropsOverview: () => request<import("../types").DropsOverviewResponse>("/api/twitch/drops"),
   claimDropReward: (drop_instance_id: string) =>
     request<import("../types").ClaimDropResult>("/api/twitch/drops/claim", {
       method: "POST",
       body: JSON.stringify({ drop_instance_id }),
     }),
+  getChannelAvailableDrops: (channelId: string) =>
+    request<import("../types").ChannelAvailableDropsResponse>(
+      `/api/twitch/drops/channel/${encodeURIComponent(channelId)}`
+    ),
 
   // Client-Integrity (KPSDK) Token Cache
   getClientIntegrity: () =>
@@ -343,6 +372,8 @@ export const api = {
       method: "DELETE",
     }),
   getIrcCredentials: () => request<IrcCredentials>("/api/auth/irc-credentials"),
+  getPubSubCredentials: () =>
+    request<import("../types").PubSubCredentials>("/api/auth/pubsub-credentials"),
   refreshAuth: () =>
     request<{ refreshed: boolean; expired: boolean; session: PublicAuthSession | null }>(
       "/api/auth/refresh",

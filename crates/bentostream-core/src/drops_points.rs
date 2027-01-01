@@ -8,9 +8,11 @@ use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
 use crate::models::{
-    AdblockManifest, AutoClaimOrbEvent, AutoClaimPointsResponse, ChannelPointsBalanceItem,
-    ClaimDropResult, ClientIntegrityRecord, DropBenefitItem, DropCampaignItem, DropRewardProgress,
-    DropsOverviewResponse, PointsLeaderboardResponse, WebAuthSession,
+    AdblockManifest, AutoClaimOrbEvent, AutoClaimPointsResponse, ChannelAvailableDropItem,
+    ChannelAvailableDropsResponse, ChannelPointsBalanceItem, ClaimDropResult, ClaimMomentResult,
+    ClientIntegrityRecord, ContributeGoalResult, DropBenefitItem, DropCampaignItem,
+    DropRewardProgress, DropsOverviewResponse, JoinRaidResult, MakePredictionResult,
+    PointsLeaderboardResponse, WebAuthSession,
 };
 use crate::storage::normalize_login;
 use crate::twitch_gql::TwitchGqlClient;
@@ -19,6 +21,22 @@ const INVENTORY_QUERY_HASH: &str =
     "d86775d0ef16a63a33ad52e80eaff963b2d5b72fada7c991504a57496e1d8e4b";
 const CLAIM_DROP_REWARDS_HASH: &str =
     "a455deea71bdc9015b78eb49f4acfbce8baa7ccbedd28e549bb025bd0f751930";
+const JOIN_RAID_HASH: &str =
+    "c6a332a86d1087fbbb1a8623aa01bd1313d2386e7c63be60fdb2d1901f01a4ae";
+const MAKE_PREDICTION_HASH: &str =
+    "b44682ecc88358817009f20e69d75081b1e58825bb40aa53d5dbadcc17c881d8";
+const CLAIM_MOMENT_HASH: &str =
+    "e2d67415aead910f7f9ceb45a77b750a1e1d9622c936d832328a0689e054db62";
+const CONTRIBUTE_COMMUNITY_GOAL_HASH: &str =
+    "5774f0ea5d89587d73021a2e03c3c44777d903840c608754a1be519f51e37bb6";
+const AVAILABLE_DROPS_HIGHLIGHT_HASH: &str =
+    "9a62a09bce5b53e26e64a671e530bc599cb6aab1e5ba3cbd5d85966d3940716f";
+
+fn random_transaction_id() -> String {
+    let mut bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut bytes);
+    hex::encode(bytes)
+}
 
 /// Strips common cookie / header wrappers (`auth-token=`, `OAuth `, quotes, semicolons)
 /// so users can paste either the raw cookie value or a copied header snippet.
@@ -576,6 +594,491 @@ impl DropsPointsService {
             message,
         })
     }
+
+    /// Immediately claims a single `+50` Channel Points bonus orb when pushed via
+    /// `community-points-user-v1.<user_id>` (`claim-available`), avoiding any polling delay.
+    pub async fn claim_orb_by_id(
+        &self,
+        gql: &TwitchGqlClient,
+        manifest: &AdblockManifest,
+        web_auth: Option<&WebAuthSession>,
+        channel_id: &str,
+        login: &str,
+        claim_id: &str,
+        integrity: Option<&ClientIntegrityRecord>,
+    ) -> Result<Option<AutoClaimOrbEvent>> {
+        let Some(wa) = web_auth.filter(|w| !w.auth_token.is_empty()) else {
+            return Err(anyhow!(
+                "Connect your optional Twitch Web auth-token to claim Channel Points orbs."
+            ));
+        };
+        let clean_channel_id = channel_id.trim();
+        let clean_claim_id = claim_id.trim();
+        if clean_channel_id.is_empty() || clean_claim_id.is_empty() {
+            return Err(anyhow!("channel_id and claim_id are required"));
+        }
+        let norm_login = normalize_login(login);
+        let label = if norm_login.is_empty() {
+            clean_channel_id.to_string()
+        } else {
+            norm_login.clone()
+        };
+
+        let claimed = self
+            .claim_single_orb(
+                gql,
+                manifest,
+                &wa.auth_token,
+                clean_channel_id,
+                &label,
+                clean_claim_id,
+                integrity,
+            )
+            .await?;
+
+        if let Some(ref ev) = claimed {
+            self.session_orbs_claimed.fetch_add(1, Ordering::Relaxed);
+            self.session_bonus_points
+                .fetch_add(ev.points_earned, Ordering::Relaxed);
+            if !norm_login.is_empty() {
+                let mut cache = self.balances_cache.write().await;
+                if let Some(cached) = cache.get_mut(&norm_login) {
+                    cached.balance = ev.new_balance;
+                    cached.has_available_claim = false;
+                    cached.available_claim_id = None;
+                    cached.last_updated = ev.claimed_at;
+                }
+            }
+        }
+
+        Ok(claimed)
+    }
+
+    /// Joins an outgoing Twitch raid party via `JoinRaid` so Twitch awards the `+250`
+    /// Raid Channel Points bonus when the raid launches.
+    pub async fn join_raid(
+        &self,
+        gql: &TwitchGqlClient,
+        manifest: &AdblockManifest,
+        web_auth: Option<&WebAuthSession>,
+        raid_id: &str,
+        integrity: Option<&ClientIntegrityRecord>,
+    ) -> Result<JoinRaidResult> {
+        let Some(wa) = web_auth.filter(|w| !w.auth_token.is_empty()) else {
+            return Ok(JoinRaidResult {
+                raid_id: raid_id.to_string(),
+                joined: false,
+                message: "First-party Web Session not connected (skipped +250 raid bonus join)."
+                    .to_string(),
+            });
+        };
+
+        let clean_id = raid_id.trim();
+        if clean_id.is_empty() {
+            return Err(anyhow!("raid_id cannot be empty"));
+        }
+
+        let body = json!({
+            "operationName": "JoinRaid",
+            "variables": {
+                "input": {
+                    "raidID": clean_id
+                }
+            },
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": JOIN_RAID_HASH
+                }
+            }
+        });
+
+        let data = gql
+            .post_gql_with_integrity(
+                &manifest.gql.endpoint,
+                &manifest.gql.client_id,
+                Some(&wa.auth_token),
+                integrity,
+                &body,
+            )
+            .await?;
+
+        if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
+            if !errors.is_empty() {
+                let msg = errors[0]
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("JoinRaid rejected");
+                return Ok(JoinRaidResult {
+                    raid_id: clean_id.to_string(),
+                    joined: false,
+                    message: format!("Twitch JoinRaid error: {}", msg),
+                });
+            }
+        }
+
+        Ok(JoinRaidResult {
+            raid_id: clean_id.to_string(),
+            joined: true,
+            message: "Joined raid party (+250 Channel Points eligible)".to_string(),
+        })
+    }
+
+    /// Places a manual user wager on an active Twitch Prediction via `MakePrediction`.
+    pub async fn make_prediction(
+        &self,
+        gql: &TwitchGqlClient,
+        manifest: &AdblockManifest,
+        web_auth: Option<&WebAuthSession>,
+        event_id: &str,
+        outcome_id: &str,
+        points: u64,
+        integrity: Option<&ClientIntegrityRecord>,
+    ) -> Result<MakePredictionResult> {
+        let Some(wa) = web_auth.filter(|w| !w.auth_token.is_empty()) else {
+            return Err(anyhow!(
+                "Connect your optional First-Party Web Session to place Predictions natively."
+            ));
+        };
+
+        let clean_event = event_id.trim();
+        let clean_outcome = outcome_id.trim();
+        if clean_event.is_empty() || clean_outcome.is_empty() {
+            return Err(anyhow!("event_id and outcome_id are required"));
+        }
+        if points == 0 || points > 250_000 {
+            return Err(anyhow!("Prediction wager must be between 1 and 250,000 points"));
+        }
+
+        let body = json!({
+            "operationName": "MakePrediction",
+            "variables": {
+                "input": {
+                    "eventID": clean_event,
+                    "outcomeID": clean_outcome,
+                    "points": points,
+                    "transactionID": random_transaction_id(),
+                }
+            },
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": MAKE_PREDICTION_HASH
+                }
+            }
+        });
+
+        let data = gql
+            .post_gql_with_integrity(
+                &manifest.gql.endpoint,
+                &manifest.gql.client_id,
+                Some(&wa.auth_token),
+                integrity,
+                &body,
+            )
+            .await?;
+
+        if let Some(code) = data
+            .pointer("/data/makePrediction/error/code")
+            .and_then(|v| v.as_str())
+        {
+            let friendly = match code {
+                "NOT_ENOUGH_POINTS" => "Not enough Channel Points for that wager.".to_string(),
+                "EVENT_LOCKED" | "PREDICTION_WINDOW_CLOSED" => {
+                    "Prediction window has already locked.".to_string()
+                }
+                "ALREADY_PREDICTED" | "CANNOT_CHANGE_OUTCOME" => {
+                    "You already predicted on a different outcome.".to_string()
+                }
+                other => format!("Prediction rejected ({})", other),
+            };
+            return Ok(MakePredictionResult {
+                event_id: clean_event.to_string(),
+                outcome_id: clean_outcome.to_string(),
+                points,
+                accepted: false,
+                error_code: Some(code.to_string()),
+                message: friendly,
+            });
+        }
+
+        if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
+            if !errors.is_empty() {
+                let msg = errors[0]
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("MakePrediction failed");
+                return Err(anyhow!("Twitch GQL error: {}", msg));
+            }
+        }
+
+        Ok(MakePredictionResult {
+            event_id: clean_event.to_string(),
+            outcome_id: clean_outcome.to_string(),
+            points,
+            accepted: true,
+            error_code: None,
+            message: format!("Placed {} pts prediction!", points),
+        })
+    }
+
+    /// Claims an active Twitch Channel Moment badge via `CommunityMomentCallout_Claim`.
+    pub async fn claim_moment(
+        &self,
+        gql: &TwitchGqlClient,
+        manifest: &AdblockManifest,
+        web_auth: Option<&WebAuthSession>,
+        moment_id: &str,
+        integrity: Option<&ClientIntegrityRecord>,
+    ) -> Result<ClaimMomentResult> {
+        let Some(wa) = web_auth.filter(|w| !w.auth_token.is_empty()) else {
+            return Ok(ClaimMomentResult {
+                moment_id: moment_id.to_string(),
+                claimed: false,
+                message: "First-party Web Session not connected.".to_string(),
+            });
+        };
+
+        let clean_id = moment_id.trim();
+        if clean_id.is_empty() {
+            return Err(anyhow!("moment_id cannot be empty"));
+        }
+
+        let body = json!({
+            "operationName": "CommunityMomentCallout_Claim",
+            "variables": {
+                "input": {
+                    "momentID": clean_id
+                }
+            },
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": CLAIM_MOMENT_HASH
+                }
+            }
+        });
+
+        let data = gql
+            .post_gql_with_integrity(
+                &manifest.gql.endpoint,
+                &manifest.gql.client_id,
+                Some(&wa.auth_token),
+                integrity,
+                &body,
+            )
+            .await?;
+
+        if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
+            if !errors.is_empty() {
+                let msg = errors[0]
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Moment claim failed");
+                return Ok(ClaimMomentResult {
+                    moment_id: clean_id.to_string(),
+                    claimed: false,
+                    message: format!("Moment claim error: {}", msg),
+                });
+            }
+        }
+
+        Ok(ClaimMomentResult {
+            moment_id: clean_id.to_string(),
+            claimed: true,
+            message: "Claimed Twitch Moment badge!".to_string(),
+        })
+    }
+
+    /// Contributes Channel Points toward a streamer's active Community Goal via
+    /// `ContributeCommunityPointsCommunityGoal`.
+    pub async fn contribute_community_goal(
+        &self,
+        gql: &TwitchGqlClient,
+        manifest: &AdblockManifest,
+        web_auth: Option<&WebAuthSession>,
+        channel_id: &str,
+        goal_id: &str,
+        amount: u64,
+        integrity: Option<&ClientIntegrityRecord>,
+    ) -> Result<ContributeGoalResult> {
+        let Some(wa) = web_auth.filter(|w| !w.auth_token.is_empty()) else {
+            return Err(anyhow!(
+                "Connect your optional First-Party Web Session to contribute to Community Goals."
+            ));
+        };
+
+        let clean_channel = channel_id.trim();
+        let clean_goal = goal_id.trim();
+        if clean_channel.is_empty() || clean_goal.is_empty() {
+            return Err(anyhow!("channel_id and goal_id are required"));
+        }
+        if amount == 0 {
+            return Err(anyhow!("Contribution amount must be greater than 0"));
+        }
+
+        let body = json!({
+            "operationName": "ContributeCommunityPointsCommunityGoal",
+            "variables": {
+                "input": {
+                    "amount": amount,
+                    "channelID": clean_channel,
+                    "goalID": clean_goal,
+                    "transactionID": random_transaction_id(),
+                }
+            },
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": CONTRIBUTE_COMMUNITY_GOAL_HASH
+                }
+            }
+        });
+
+        let data = gql
+            .post_gql_with_integrity(
+                &manifest.gql.endpoint,
+                &manifest.gql.client_id,
+                Some(&wa.auth_token),
+                integrity,
+                &body,
+            )
+            .await?;
+
+        if let Some(err) = data
+            .pointer("/data/contributeCommunityPointsCommunityGoal/error")
+            .filter(|v| !v.is_null())
+        {
+            let code = err
+                .get("code")
+                .and_then(|v| v.as_str())
+                .unwrap_or("CONTRIBUTION_ERROR")
+                .to_string();
+            return Ok(ContributeGoalResult {
+                channel_id: clean_channel.to_string(),
+                goal_id: clean_goal.to_string(),
+                amount,
+                contributed: false,
+                error_code: Some(code.clone()),
+                message: format!("Goal contribution failed ({})", code),
+            });
+        }
+
+        if let Some(errors) = data.get("errors").and_then(|v| v.as_array()) {
+            if !errors.is_empty() {
+                let msg = errors[0]
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Goal contribution rejected");
+                return Err(anyhow!("Twitch GQL error: {}", msg));
+            }
+        }
+
+        Ok(ContributeGoalResult {
+            channel_id: clean_channel.to_string(),
+            goal_id: clean_goal.to_string(),
+            amount,
+            contributed: true,
+            error_code: None,
+            message: format!("Contributed {} pts toward community goal!", amount),
+        })
+    }
+
+    /// Queries `DropsHighlightService_AvailableDrops` to check whether the currently watched
+    /// channel has active Twitch Drop campaigns enabled.
+    pub async fn fetch_channel_available_drops(
+        &self,
+        gql: &TwitchGqlClient,
+        manifest: &AdblockManifest,
+        web_auth: Option<&WebAuthSession>,
+        channel_id: &str,
+        integrity: Option<&ClientIntegrityRecord>,
+    ) -> Result<ChannelAvailableDropsResponse> {
+        let clean_id = channel_id.trim();
+        if clean_id.is_empty() {
+            return Err(anyhow!("channel_id cannot be empty"));
+        }
+
+        let body = json!({
+            "operationName": "DropsHighlightService_AvailableDrops",
+            "variables": {
+                "channelID": clean_id
+            },
+            "extensions": {
+                "persistedQuery": {
+                    "version": 1,
+                    "sha256Hash": AVAILABLE_DROPS_HIGHLIGHT_HASH
+                }
+            }
+        });
+
+        let auth_tok = web_auth
+            .map(|w| w.auth_token.as_str())
+            .filter(|s| !s.is_empty());
+
+        let data = gql
+            .post_gql_with_integrity(
+                &manifest.gql.endpoint,
+                &manifest.gql.client_id,
+                auth_tok,
+                integrity,
+                &body,
+            )
+            .await?;
+
+        Ok(parse_channel_available_drops(clean_id, &data))
+    }
+}
+
+pub fn parse_channel_available_drops(
+    channel_id: &str,
+    data: &Value,
+) -> ChannelAvailableDropsResponse {
+    let mut campaigns = Vec::new();
+    if let Some(arr) = data
+        .pointer("/data/channel/viewerDropCampaigns")
+        .and_then(|v| v.as_array())
+    {
+        for raw in arr {
+            let Some(id) = raw.get("id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let name = raw
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Drops Campaign")
+                .to_string();
+            let game_name = raw
+                .pointer("/game/displayName")
+                .or_else(|| raw.pointer("/game/name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Twitch Drops")
+                .to_string();
+            let end_at = raw
+                .get("endAt")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let details_url = raw
+                .get("detailsURL")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            campaigns.push(ChannelAvailableDropItem {
+                id: id.to_string(),
+                name,
+                game_name,
+                end_at,
+                details_url,
+            });
+        }
+    }
+
+    ChannelAvailableDropsResponse {
+        channel_id: channel_id.to_string(),
+        drops_active: !campaigns.is_empty(),
+        campaigns,
+    }
 }
 
 fn parse_points_balance_user(
@@ -1062,5 +1565,39 @@ mod tests {
         assert!(camp.drops[0].can_claim);
         assert_eq!(camp.drops[0].drop_instance_id.as_deref(), Some("inst-999"));
         assert!(!camp.drops[1].can_claim);
+    }
+
+    #[test]
+    fn parses_channel_available_drops_active_and_empty() {
+        let active = json!({
+            "data": {
+                "channel": {
+                    "viewerDropCampaigns": [
+                        {
+                            "id": "dc-1",
+                            "name": "Winter Launch Drops",
+                            "endAt": "2027-02-01T00:00:00Z",
+                            "detailsURL": "https://example.com/drops",
+                            "game": { "displayName": "Path of Exile 2" }
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = parse_channel_available_drops("991122", &active);
+        assert!(parsed.drops_active);
+        assert_eq!(parsed.campaigns.len(), 1);
+        assert_eq!(parsed.campaigns[0].name, "Winter Launch Drops");
+        assert_eq!(parsed.campaigns[0].game_name, "Path of Exile 2");
+
+        let empty = json!({ "data": { "channel": { "viewerDropCampaigns": null } } });
+        let parsed_empty = parse_channel_available_drops("991122", &empty);
+        assert!(!parsed_empty.drops_active);
+        assert!(parsed_empty.campaigns.is_empty());
+
+        let tx1 = random_transaction_id();
+        let tx2 = random_transaction_id();
+        assert_eq!(tx1.len(), 32);
+        assert_ne!(tx1, tx2);
     }
 }

@@ -70,8 +70,21 @@ export interface ChatHubOptions {
     lastReadMessageId: string | null
   ) => void;
   onRoomStateChange?: (channel: string, state: RoomState) => void;
+  onBackgroundMention?: (event: { channel: string; message: ChatMessage }) => void;
   onStateChange: (state: "connecting" | "connected" | "disconnected") => void;
   onAuthFailed?: (reason: string) => void;
+}
+
+export function messageMentionsUser(
+  msg: ChatMessage,
+  userLogin: string | null | undefined
+): boolean {
+  const cleanLogin = userLogin?.trim().toLowerCase();
+  if (!cleanLogin || msg.isSystem || msg.isHistorical || !msg.text) return false;
+  if (msg.username.toLowerCase() === cleanLogin) return false;
+  const escaped = cleanLogin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`(^|[^a-z0-9_])@?${escaped}(?=$|[^a-z0-9_])`, "i");
+  return re.test(msg.text);
 }
 
 export interface ParsedNotice {
@@ -344,6 +357,7 @@ export class TwitchChatHub {
 
   private login: string | null = null;
   private token: string | null = null;
+  private mentionLogin: string | null = null;
   private hasCredsInitialized = false;
 
   private desiredChannels = new Set<string>();
@@ -365,6 +379,10 @@ export class TwitchChatHub {
     this.opts = opts;
     this.maxMessages = opts.maxMessagesPerChannel ?? DEFAULT_MAX_MESSAGES;
     this.flushIntervalMs = opts.flushIntervalMs ?? DEFAULT_FLUSH_INTERVAL_MS;
+  }
+
+  setMentionLogin(login: string | null): void {
+    this.mentionLogin = login ? login.trim().toLowerCase() : null;
   }
 
   setCredentials(login: string | null, token: string | null): void {
@@ -732,13 +750,26 @@ export class TwitchChatHub {
         this.opts.onStateChange("connected");
       }
       this.pushToBuffer(parsed.channel, parsed);
-      if (parsed.channel === this.focusedChannel) {
-        this.scheduleFocusedFlush();
-      } else {
+      const isUnfocusedChannel = parsed.channel !== this.focusedChannel;
+      const isWindowHidden =
+        typeof document !== "undefined" && document.visibilityState === "hidden";
+
+      if (isUnfocusedChannel) {
         this.unreadCounts.set(
           parsed.channel,
           (this.unreadCounts.get(parsed.channel) ?? 0) + 1
         );
+      } else {
+        this.scheduleFocusedFlush();
+      }
+
+      const targetMention = this.mentionLogin ?? this.login;
+      if (
+        (isUnfocusedChannel || isWindowHidden) &&
+        targetMention &&
+        messageMentionsUser(parsed, targetMention)
+      ) {
+        this.opts.onBackgroundMention?.({ channel: parsed.channel, message: parsed });
       }
     }
   }

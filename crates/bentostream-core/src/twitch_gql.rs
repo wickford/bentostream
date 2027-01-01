@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use crate::models::{
     AdblockManifest, ChannelArchiveResponse, ChannelPointsAutomaticReward,
     ChannelPointsCustomReward, ChannelPointsInfo, ChannelStatus, ClientIntegrityRecord, ClipItem,
-    ClipQuality, DropsLiveStreamItem, LiveStreamInfo, TokenProfile, VodItem,
+    ClipQuality, CommunityGoalItem, DropsLiveStreamItem, LiveStreamInfo, TokenProfile, VodItem,
 };
 
 /// Returns true when a Twitch GQL error message indicates a Kasada/KPSDK Client-Integrity gate.
@@ -597,7 +597,7 @@ impl TwitchGqlClient {
             return Err(anyhow!("channel login cannot be empty"));
         }
 
-        let body = json!({
+        let body_with_goals = json!({
             "query": r#"query($login: String!) {
                 user(login: $login) {
                     id
@@ -629,6 +629,17 @@ impl TwitchGqlClient {
                                 isEnabled
                                 type
                             }
+                            goals {
+                                id
+                                title
+                                description
+                                isInStock
+                                pointsContributed
+                                amountNeeded
+                                perStreamUserMaximumContribution
+                                status
+                                backgroundColor
+                            }
                         }
                     }
                 }
@@ -636,9 +647,53 @@ impl TwitchGqlClient {
             "variables": { "login": clean }
         });
 
-        let data = self
-            .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body)
+        let mut data = self
+            .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body_with_goals)
             .await?;
+
+        if data.pointer("/data/user").filter(|v| !v.is_null()).is_none() && data.get("errors").is_some() {
+            let fallback_body = json!({
+                "query": r#"query($login: String!) {
+                    user(login: $login) {
+                        id
+                        login
+                        channel {
+                            id
+                            communityPointsSettings {
+                                name
+                                isEnabled
+                                image { url }
+                                customRewards {
+                                    id
+                                    title
+                                    prompt
+                                    cost
+                                    isEnabled
+                                    isPaused
+                                    isInStock
+                                    isUserInputRequired
+                                    backgroundColor
+                                    cooldownExpiresAt
+                                    image { url }
+                                    defaultImage { url }
+                                }
+                                automaticRewards {
+                                    id
+                                    cost
+                                    defaultCost
+                                    isEnabled
+                                    type
+                                }
+                            }
+                        }
+                    }
+                }"#,
+                "variables": { "login": clean }
+            });
+            data = self
+                .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &fallback_body)
+                .await?;
+        }
 
         let user = data
             .pointer("/data/user")
@@ -671,6 +726,7 @@ impl TwitchGqlClient {
                 image_url: None,
                 custom_rewards: vec![],
                 automatic_rewards: vec![],
+                community_goals: vec![],
             });
         };
 
@@ -772,6 +828,50 @@ impl TwitchGqlClient {
             }
         }
 
+        let mut community_goals = Vec::new();
+        if let Some(arr) = settings.get("goals").and_then(|v| v.as_array()) {
+            for g in arr {
+                let id = g.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                let title = g.get("title").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() || title.is_empty() {
+                    continue;
+                }
+                let status = g
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("STARTED")
+                    .to_uppercase();
+                community_goals.push(CommunityGoalItem {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    description: g
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_string()),
+                    is_in_stock: g.get("isInStock").and_then(|v| v.as_bool()).unwrap_or(true),
+                    points_contributed: g
+                        .get("pointsContributed")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    amount_needed: g
+                        .get("amountNeeded")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    per_stream_user_maximum_contribution: g
+                        .get("perStreamUserMaximumContribution")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    status,
+                    background_color: g
+                        .get("backgroundColor")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()),
+                });
+            }
+        }
+
         Ok(ChannelPointsInfo {
             channel_id,
             login: resolved_login,
@@ -780,6 +880,7 @@ impl TwitchGqlClient {
             image_url,
             custom_rewards,
             automatic_rewards,
+            community_goals,
         })
     }
 

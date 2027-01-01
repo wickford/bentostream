@@ -6,6 +6,7 @@ import {
   Compass,
   Film,
   Flame,
+  Gift,
   GripVertical,
   LayoutGrid,
   Leaf,
@@ -25,7 +26,13 @@ import {
   openTwitchRewardsPanel,
   syncTwitchRewardsPanel,
 } from "./api/client";
-import { TwitchRaidListener, type OutgoingRaidEvent } from "./api/twitchRaids";
+import type { ChatMessage } from "./api/twitchChat";
+import {
+  TwitchPubSubClient,
+  type ChannelPrediction,
+  type PubSubEvent,
+  type UserPredictionBet,
+} from "./api/twitchPubSub";
 import { AdblockModal } from "./components/AdblockModal";
 import { AlertsSettingsModal } from "./components/AlertsSettingsModal";
 import { AuthModal } from "./components/AuthModal";
@@ -42,14 +49,17 @@ import { Sidebar } from "./components/Sidebar";
 import type {
   AdblockStatusResponse,
   AppSettings,
+  ChannelAvailableDropsResponse,
   ChannelPointsInfo,
   ChannelStatus,
+  CommunityGoalItem,
   DropsOverviewResponse,
   Folder,
   FolderStore,
   HealthResponse,
   PublicAuthSession,
   PublicWebAuthSession,
+  SessionPointsEarnings,
   WatchHeartbeatChannelReq,
   WatchTrackerSnapshot,
 } from "./types";
@@ -77,6 +87,7 @@ interface PendingStreamSwitch {
   targetAvatarUrl: string | null;
   viewerCount: number;
   secondsLeft: number;
+  raidBonusJoined?: boolean;
 }
 
 const EMPTY_FOLDERS: FolderStore = {
@@ -86,6 +97,15 @@ const EMPTY_FOLDERS: FolderStore = {
   pinned_channels: [],
   show_offline: true,
   updated_at: "",
+};
+
+const EMPTY_SESSION_EARNINGS: SessionPointsEarnings = {
+  totalEarned: 0,
+  byReason: {},
+  momentsClaimed: 0,
+  raidsJoined: 0,
+  liveBalancesByChannelId: {},
+  pubsubConnected: false,
 };
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -112,6 +132,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_claim_channel_points: true,
   auto_claim_drops: true,
   prefetch_low_latency: true,
+  auto_claim_moments: true,
+  mention_notifications_enabled: true,
 };
 
 export const App: React.FC = () => {
@@ -142,9 +164,27 @@ export const App: React.FC = () => {
     latencySec: number | null;
   } | null>(null);
 
-  // Live Alerts & Auto-Switch / Raid Countdown state
+  // Live Alerts, Auto-Switch, Real-Time PubSub Points/Predictions/Goals & Mentions
   const [liveAlerts, setLiveAlerts] = useState<LiveAlertItem[]>([]);
   const [pendingSwitch, setPendingSwitch] = useState<PendingStreamSwitch | null>(null);
+  const [sessionEarnings, setSessionEarnings] =
+    useState<SessionPointsEarnings>(EMPTY_SESSION_EARNINGS);
+  const [predictionsByChannelId, setPredictionsByChannelId] = useState<
+    Record<string, ChannelPrediction>
+  >({});
+  const [userPredictionsByEventId, setUserPredictionsByEventId] = useState<
+    Record<string, UserPredictionBet>
+  >({});
+  const [dismissedPredictionIds, setDismissedPredictionIds] = useState<Record<string, boolean>>({});
+  const [communityGoalsByChannelId, setCommunityGoalsByChannelId] = useState<
+    Record<string, CommunityGoalItem[]>
+  >({});
+  const [channelDropsCache, setChannelDropsCache] = useState<
+    Record<string, { data: ChannelAvailableDropsResponse; fetchedAt: number }>
+  >({});
+  const [unreadMentionsByChannel, setUnreadMentionsByChannel] = useState<Record<string, number>>(
+    {}
+  );
 
   // Modals & Toast
   const [editingFolder, setEditingFolder] = useState<{ open: boolean; folder: Folder | null }>({
@@ -173,6 +213,8 @@ export const App: React.FC = () => {
   folderStoreRef.current = folderStore;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const webAuthRef = useRef(webAuth);
+  webAuthRef.current = webAuth;
   const activeChannelsRef = useRef(activeChannels);
   activeChannelsRef.current = activeChannels;
   const focusedChannelRef = useRef(focusedChannel);
@@ -181,6 +223,10 @@ export const App: React.FC = () => {
   showingDiscoverRef.current = showingDiscover;
   const seededLiveSetRef = useRef<Set<string> | null>(null);
   const integrityMintPromiseRef = useRef<Promise<boolean> | null>(null);
+  const joinedRaidIdsRef = useRef<Set<string>>(new Set());
+  const claimedMomentIdsRef = useRef<Set<string>>(new Set());
+  const claimedOrbIdsRef = useRef<Set<string>>(new Set());
+  const lastMentionNotifyAtRef = useRef<Record<string, number>>({});
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -540,49 +586,432 @@ export const App: React.FC = () => {
     }
   }, [pendingSwitch, showingDiscover, activeChannels]);
 
-  // Anonymous Twitch PubSub `raid.<channel_id>` listener for instant outgoing raid detection
-  const raidListenerRef = useRef<TwitchRaidListener | null>(null);
-  useEffect(() => {
-    const listener = new TwitchRaidListener((ev: OutgoingRaidEvent) => {
-      if (!settingsRef.current.auto_follow_raids || showingDiscoverRef.current) return;
-      const sourceLogin = activeChannelsRef.current.find(
-        (ch) => channelMapRef.current[ch]?.id === ev.sourceChannelId
-      );
-      if (!sourceLogin) return;
-      const sourceInfo = channelMapRef.current[sourceLogin];
-      setPendingSwitch({
-        kind: "raid",
-        fromLogin: sourceLogin,
-        fromDisplayName: sourceInfo?.display_name ?? sourceLogin,
-        targetLogin: ev.targetLogin,
-        targetDisplayName: ev.targetDisplayName,
-        targetAvatarUrl: ev.targetAvatarUrl,
-        viewerCount: ev.viewerCount,
-        secondsLeft: 8,
-      });
-    });
-    raidListenerRef.current = listener;
-    return () => {
-      listener.disconnect();
-      raidListenerRef.current = null;
-    };
+  // Helper: look up tracked/active channel info by Twitch numeric channel ID
+  const findChannelById = useCallback((channelId: string): ChannelStatus | null => {
+    for (const ch of Object.values(channelMapRef.current)) {
+      if (ch.id === channelId) return ch;
+    }
+    return null;
   }, []);
 
-  const activeRaidChannelIdsKey = useMemo(() => {
-    if (showingDiscover || !settings.auto_follow_raids) return "";
+  // Unified Real-Time Twitch PubSub client:
+  // - Anonymous pool: video-playback-by-id, raid, predictions-channel-v1, community-points-channel-v1, community-moments-channel-v1
+  // - Authenticated user socket (when Web Session connected): community-points-user-v1, predictions-user-v1
+  const pubsubRef = useRef<TwitchPubSubClient | null>(null);
+  useEffect(() => {
+    const attemptJoinRaid = async (raidId: string): Promise<boolean> => {
+      if (!raidId || !webAuthRef.current?.connected) return false;
+      if (joinedRaidIdsRef.current.has(raidId)) return true;
+      joinedRaidIdsRef.current.add(raidId);
+      try {
+        const res = await api.joinRaid(raidId);
+        if (res.joined) {
+          setSessionEarnings((prev) => ({
+            ...prev,
+            raidsJoined: prev.raidsJoined + 1,
+          }));
+          return true;
+        }
+        joinedRaidIdsRef.current.delete(raidId);
+      } catch {
+        joinedRaidIdsRef.current.delete(raidId);
+      }
+      return false;
+    };
+
+    const client = new TwitchPubSubClient({
+      onUserPubSubStateChange: (connected) => {
+        setSessionEarnings((prev) =>
+          prev.pubsubConnected === connected ? prev : { ...prev, pubsubConnected: connected }
+        );
+      },
+      onEvent: (ev: PubSubEvent) => {
+        switch (ev.kind) {
+          case "claim-available": {
+            if (
+              !settingsRef.current.auto_claim_channel_points ||
+              !webAuthRef.current?.connected ||
+              claimedOrbIdsRef.current.has(ev.claimId)
+            ) {
+              return;
+            }
+            claimedOrbIdsRef.current.add(ev.claimId);
+            const chInfo = findChannelById(ev.channelId);
+            const login = chInfo?.login ?? "";
+            api
+              .claimPointsOrbById(ev.channelId, login, ev.claimId)
+              .then((res) => {
+                if (res.claimed && res.event) {
+                  const label = login ? `#${login}` : "channel";
+                  showToast(
+                    `Instant auto-claimed +${res.event.points_earned} Channel Points on ${label}`
+                  );
+                  if (res.event.new_balance > 0) {
+                    setSessionEarnings((prev) => ({
+                      ...prev,
+                      liveBalancesByChannelId: {
+                        ...prev.liveBalancesByChannelId,
+                        [ev.channelId]: res.event!.new_balance,
+                      },
+                    }));
+                  }
+                  api
+                    .getWatchStatus()
+                    .then((snap) => setWatchSnapshot(snap))
+                    .catch(() => {});
+                }
+              })
+              .catch(() => {
+                claimedOrbIdsRef.current.delete(ev.claimId);
+              });
+            return;
+          }
+
+          case "points-earned": {
+            setSessionEarnings((prev) => {
+              const prevReason = prev.byReason[ev.reasonCode] ?? 0;
+              return {
+                ...prev,
+                totalEarned: prev.totalEarned + ev.pointsEarned,
+                byReason: {
+                  ...prev.byReason,
+                  [ev.reasonCode]: prevReason + ev.pointsEarned,
+                },
+                liveBalancesByChannelId: {
+                  ...prev.liveBalancesByChannelId,
+                  [ev.channelId]: ev.newBalance,
+                },
+              };
+            });
+            return;
+          }
+
+          case "points-spent": {
+            setSessionEarnings((prev) => ({
+              ...prev,
+              liveBalancesByChannelId: {
+                ...prev.liveBalancesByChannelId,
+                [ev.channelId]: ev.newBalance,
+              },
+            }));
+            return;
+          }
+
+          case "stream-up": {
+            const chInfo = findChannelById(ev.channelId);
+            if (!chInfo) return;
+            const key = chInfo.login.toLowerCase();
+            // Short delay so Twitch GQL stream metadata catches up with PubSub edge
+            window.setTimeout(async () => {
+              try {
+                const statuses = await api.getChannelsStatus([key]);
+                const fresh = statuses[0];
+                if (!fresh) return;
+                setChannelMap((prev) => ({ ...prev, [fresh.login]: fresh }));
+
+                const prevLive = seededLiveSetRef.current;
+                if (fresh.is_live && prevLive && !prevLive.has(key)) {
+                  prevLive.add(key);
+                  const curSettings = settingsRef.current;
+                  if (
+                    curSettings.live_notifications_enabled &&
+                    shouldNotifyForChannel(
+                      folderStoreRef.current,
+                      curSettings.live_notifications_folders,
+                      key
+                    )
+                  ) {
+                    pushLiveAlert(fresh);
+                    if (curSettings.live_notifications_sound) {
+                      playLiveChime();
+                    }
+                    const gameText = fresh.stream?.game_name
+                      ? ` playing ${fresh.stream.game_name}`
+                      : "";
+                    fireDesktopNotification({
+                      title: `${fresh.display_name} is now LIVE`,
+                      body: `${fresh.stream?.title || `Now live${gameText}`}`,
+                      icon: fresh.profile_image_url,
+                      onClick: () => {
+                        setArchiveChannel(null);
+                        setActiveChannels((prev) => (prev.includes(key) ? prev : [key]));
+                        setFocusedChannel(key);
+                        setShowingDiscover(false);
+                      },
+                    }).catch(() => {});
+                  }
+                }
+              } catch {
+                // Ignore transient GQL fetch error
+              }
+            }, 1800);
+            return;
+          }
+
+          case "stream-down": {
+            const chInfo = findChannelById(ev.channelId);
+            if (!chInfo) return;
+            const key = chInfo.login.toLowerCase();
+            if (seededLiveSetRef.current) {
+              seededLiveSetRef.current.delete(key);
+            }
+            setChannelMap((prev) => {
+              const existing = prev[key];
+              if (!existing || !existing.is_live) return prev;
+              return {
+                ...prev,
+                [key]: { ...existing, is_live: false, stream: null },
+              };
+            });
+            triggerOfflineAutoSwitch(key);
+            return;
+          }
+
+          case "viewcount": {
+            const chInfo = findChannelById(ev.channelId);
+            if (!chInfo) return;
+            const key = chInfo.login.toLowerCase();
+            setChannelMap((prev) => {
+              const existing = prev[key];
+              if (!existing?.stream || existing.stream.viewers_count === ev.viewers) {
+                return prev;
+              }
+              return {
+                ...prev,
+                [key]: {
+                  ...existing,
+                  stream: { ...existing.stream, viewers_count: ev.viewers },
+                },
+              };
+            });
+            return;
+          }
+
+          case "raid-update": {
+            if (!settingsRef.current.auto_follow_raids || showingDiscoverRef.current) return;
+            const sourceLogin = activeChannelsRef.current.find(
+              (ch) => channelMapRef.current[ch]?.id === ev.raid.sourceChannelId
+            );
+            if (!sourceLogin) return;
+            // Register in the raid party early so Twitch awards the +250 Raid bonus
+            attemptJoinRaid(ev.raid.raidId).then((joined) => {
+              if (joined) {
+                showToast(
+                  `Joined raid party → ${ev.raid.targetDisplayName} (+250 pts bonus eligible)`
+                );
+              }
+            });
+            return;
+          }
+
+          case "raid-go": {
+            if (!settingsRef.current.auto_follow_raids || showingDiscoverRef.current) return;
+            const sourceLogin = activeChannelsRef.current.find(
+              (ch) => channelMapRef.current[ch]?.id === ev.raid.sourceChannelId
+            );
+            if (!sourceLogin) return;
+            const sourceInfo = channelMapRef.current[sourceLogin];
+            const alreadyJoined = joinedRaidIdsRef.current.has(ev.raid.raidId);
+            if (!alreadyJoined) {
+              attemptJoinRaid(ev.raid.raidId).catch(() => {});
+            }
+            setPendingSwitch({
+              kind: "raid",
+              fromLogin: sourceLogin,
+              fromDisplayName: sourceInfo?.display_name ?? sourceLogin,
+              targetLogin: ev.raid.targetLogin,
+              targetDisplayName: ev.raid.targetDisplayName,
+              targetAvatarUrl: ev.raid.targetAvatarUrl,
+              viewerCount: ev.raid.viewerCount,
+              secondsLeft: 8,
+              raidBonusJoined: alreadyJoined || Boolean(webAuthRef.current?.connected),
+            });
+            return;
+          }
+
+          case "prediction-event": {
+            const pred = ev.prediction;
+            setPredictionsByChannelId((prev) => ({
+              ...prev,
+              [pred.channelId]: pred,
+            }));
+            if (ev.updateType === "created") {
+              setDismissedPredictionIds((prev) => {
+                if (!prev[pred.eventId]) return prev;
+                const next = { ...prev };
+                delete next[pred.eventId];
+                return next;
+              });
+            }
+            if (pred.status === "RESOLVED" || pred.status === "CANCELED") {
+              window.setTimeout(() => {
+                setPredictionsByChannelId((prev) => {
+                  const cur = prev[pred.channelId];
+                  if (!cur || cur.eventId !== pred.eventId) return prev;
+                  const next = { ...prev };
+                  delete next[pred.channelId];
+                  return next;
+                });
+              }, 60_000);
+            }
+            return;
+          }
+
+          case "prediction-made": {
+            setUserPredictionsByEventId((prev) => ({
+              ...prev,
+              [ev.eventId]: {
+                eventId: ev.eventId,
+                channelId: ev.channelId,
+                outcomeId: ev.outcomeId,
+                points: ev.points,
+              },
+            }));
+            return;
+          }
+
+          case "prediction-result": {
+            setUserPredictionsByEventId((prev) => {
+              const existing = prev[ev.eventId];
+              return {
+                ...prev,
+                [ev.eventId]: {
+                  eventId: ev.eventId,
+                  channelId: ev.channelId || existing?.channelId || "",
+                  outcomeId: ev.outcomeId || existing?.outcomeId || "",
+                  points: ev.pointsPlaced || existing?.points || 0,
+                  resultType: ev.resultType,
+                  pointsWon: ev.pointsWon,
+                },
+              };
+            });
+            if (ev.resultType === "WIN") {
+              showToast(`Prediction WON! +${ev.pointsWon.toLocaleString()} Channel Points`);
+            } else if (ev.resultType === "REFUND") {
+              showToast("Prediction canceled — wager refunded");
+            }
+            return;
+          }
+
+          case "moment-active": {
+            if (
+              !settingsRef.current.auto_claim_moments ||
+              !webAuthRef.current?.connected ||
+              claimedMomentIdsRef.current.has(ev.momentId)
+            ) {
+              return;
+            }
+            claimedMomentIdsRef.current.add(ev.momentId);
+            const chInfo = findChannelById(ev.channelId);
+            api
+              .claimMoment(ev.momentId)
+              .then((res) => {
+                if (res.claimed) {
+                  setSessionEarnings((prev) => ({
+                    ...prev,
+                    momentsClaimed: prev.momentsClaimed + 1,
+                  }));
+                  showToast(
+                    `Auto-claimed Twitch Moment badge${chInfo ? ` on #${chInfo.login}` : ""}!`
+                  );
+                }
+              })
+              .catch(() => {
+                claimedMomentIdsRef.current.delete(ev.momentId);
+              });
+            return;
+          }
+
+          case "community-goal": {
+            setCommunityGoalsByChannelId((prev) => {
+              const cur = prev[ev.channelId] ?? [];
+              if (ev.action === "deleted") {
+                return {
+                  ...prev,
+                  [ev.channelId]: cur.filter((g) => g.id !== ev.goal.id),
+                };
+              }
+              const idx = cur.findIndex((g) => g.id === ev.goal.id);
+              const nextList =
+                idx === -1
+                  ? [...cur, ev.goal]
+                  : cur.map((g, i) => (i === idx ? ev.goal : g));
+              return { ...prev, [ev.channelId]: nextList };
+            });
+            return;
+          }
+        }
+      },
+    });
+
+    pubsubRef.current = client;
+    return () => {
+      client.disconnect();
+      pubsubRef.current = null;
+    };
+  }, [findChannelById, pushLiveAlert, showToast, triggerOfflineAutoSwitch]);
+
+  // Sync authenticated PubSub user topics whenever First-Party Web Session connects/disconnects
+  useEffect(() => {
+    if (!webAuth?.connected) {
+      pubsubRef.current?.setUserCredentials(null, null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getPubSubCredentials()
+      .then((creds) => {
+        if (cancelled) return;
+        if (creds.authenticated && creds.user_id && creds.auth_token) {
+          pubsubRef.current?.setUserCredentials(creds.user_id, creds.auth_token);
+        } else {
+          pubsubRef.current?.setUserCredentials(null, null);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [webAuth?.connected, webAuth?.user_id, webAuth?.verified_at]);
+
+  // Sync anonymous PubSub topic subscriptions (watched Bento channels + tracked sidebar channels)
+  const watchedPubSubIdsKey = useMemo(() => {
+    if (showingDiscover) return "";
     return activeChannels
       .map((ch) => channelMap[ch]?.id || "")
       .filter(Boolean)
       .sort()
       .join(",");
-  }, [showingDiscover, settings.auto_follow_raids, activeChannels, channelMap]);
+  }, [showingDiscover, activeChannels, channelMap]);
+
+  const trackedPubSubIdsKey = useMemo(() => {
+    const ids: string[] = [];
+    for (const login of trackedLogins) {
+      const id = channelMap[login]?.id;
+      if (id) ids.push(id);
+    }
+    return ids.sort().join(",");
+  }, [trackedLogins, channelMap]);
 
   useEffect(() => {
-    const ids = activeRaidChannelIdsKey ? activeRaidChannelIdsKey.split(",") : [];
-    raidListenerRef.current?.setChannelIds(ids);
-  }, [activeRaidChannelIdsKey]);
+    const watchedChannelIds = watchedPubSubIdsKey ? watchedPubSubIdsKey.split(",") : [];
+    const trackedChannelIds = trackedPubSubIdsKey ? trackedPubSubIdsKey.split(",") : [];
+    pubsubRef.current?.setSubscriptions({
+      watchedChannelIds,
+      trackedChannelIds,
+      enableRaids: settings.auto_follow_raids,
+      enableMoments: settings.auto_claim_moments,
+    });
+  }, [
+    watchedPubSubIdsKey,
+    trackedPubSubIdsKey,
+    settings.auto_follow_raids,
+    settings.auto_claim_moments,
+  ]);
 
-  // Background Auto-Claim for +50 Channel Points Bonus Orbs (uses optional First-Party Web Session)
+  // Safety-net Auto-Claim polling for +50 Channel Points Bonus Orbs.
+  // When authenticated PubSub is live, instant `claim-available` events handle orbs immediately
+  // and this loop relaxes to 4 minutes as a low-overhead backup.
   useEffect(() => {
     if (
       !webAuth?.connected ||
@@ -612,14 +1041,98 @@ export const App: React.FC = () => {
       }
     };
 
+    const pollMs = sessionEarnings.pubsubConnected ? 240_000 : 90_000;
     const initial = window.setTimeout(runClaim, 20_000);
-    const interval = window.setInterval(runClaim, 90_000);
+    const interval = window.setInterval(runClaim, pollMs);
     return () => {
       cancelled = true;
       window.clearTimeout(initial);
       window.clearInterval(interval);
     };
-  }, [webAuth?.connected, settings.auto_claim_channel_points, showingDiscover, activeChannels, showToast]);
+  }, [
+    webAuth?.connected,
+    settings.auto_claim_channel_points,
+    showingDiscover,
+    activeChannels,
+    sessionEarnings.pubsubConnected,
+    showToast,
+  ]);
+
+  // Fetch per-channel Drops Active status (cached 3 minutes per channel ID)
+  const focusedChannelIdForDrops =
+    !showingDiscover && !archiveChannel && focusedChannel
+      ? channelMap[focusedChannel]?.is_live
+        ? channelMap[focusedChannel]?.id ?? null
+        : null
+      : null;
+
+  useEffect(() => {
+    if (!focusedChannelIdForDrops) return;
+    const cached = channelDropsCache[focusedChannelIdForDrops];
+    if (cached && Date.now() - cached.fetchedAt < 3 * 60_000) return;
+
+    let cancelled = false;
+    api
+      .getChannelAvailableDrops(focusedChannelIdForDrops)
+      .then((data) => {
+        if (cancelled) return;
+        setChannelDropsCache((prev) => ({
+          ...prev,
+          [focusedChannelIdForDrops]: { data, fetchedAt: Date.now() },
+        }));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [focusedChannelIdForDrops, webAuth?.connected, channelDropsCache]);
+
+  // Clear unread @mention indicator when focusing a stream tab
+  useEffect(() => {
+    if (!focusedChannel) return;
+    setUnreadMentionsByChannel((prev) => {
+      if (!prev[focusedChannel]) return prev;
+      const next = { ...prev };
+      delete next[focusedChannel];
+      return next;
+    });
+  }, [focusedChannel]);
+
+  // Background @mention desktop alert handler from TwitchChatHub
+  const handleBackgroundMention = useCallback(
+    (ev: { channel: string; message: ChatMessage }) => {
+      const ch = ev.channel.toLowerCase();
+      if (ch !== focusedChannelRef.current) {
+        setUnreadMentionsByChannel((prev) => ({
+          ...prev,
+          [ch]: (prev[ch] ?? 0) + 1,
+        }));
+      }
+
+      if (!settingsRef.current.mention_notifications_enabled) return;
+      const now = Date.now();
+      const last = lastMentionNotifyAtRef.current[ch] ?? 0;
+      if (now - last < 8_000) return;
+      lastMentionNotifyAtRef.current[ch] = now;
+
+      if (settingsRef.current.live_notifications_sound) {
+        playLiveChime();
+      }
+      const chInfo = channelMapRef.current[ch];
+      fireDesktopNotification({
+        title: `@${ev.message.displayName} mentioned you in #${chInfo?.display_name ?? ch}`,
+        body: ev.message.text.slice(0, 140),
+        icon: chInfo?.profile_image_url ?? null,
+        onClick: () => {
+          setArchiveChannel(null);
+          setShowingDiscover(false);
+          setFocusedChannel(ch);
+          setChatVisible(true);
+        },
+      }).catch(() => {});
+    },
+    []
+  );
 
   // Background Drops Inventory refresh & Auto-Claim for completed Twitch Drops
   useEffect(() => {
@@ -1024,6 +1537,37 @@ export const App: React.FC = () => {
     return match?.id ?? "";
   }, [focusedChannel, folderStore]);
 
+  const focusedChannelId = focusedInfo?.id ?? focusedPoints?.channel_id ?? null;
+  const focusedPrediction = useMemo(() => {
+    if (!focusedChannelId || archiveChannel || showingDiscover) return null;
+    const pred = predictionsByChannelId[focusedChannelId] ?? null;
+    if (!pred || dismissedPredictionIds[pred.eventId]) return null;
+    return pred;
+  }, [
+    focusedChannelId,
+    archiveChannel,
+    showingDiscover,
+    predictionsByChannelId,
+    dismissedPredictionIds,
+  ]);
+
+  const focusedUserPredictionBet = focusedPrediction
+    ? userPredictionsByEventId[focusedPrediction.eventId] ?? null
+    : null;
+
+  const focusedLiveBalance =
+    focusedChannelId && focusedChannelId in sessionEarnings.liveBalancesByChannelId
+      ? sessionEarnings.liveBalancesByChannelId[focusedChannelId]
+      : null;
+
+  const focusedLiveGoals = focusedChannelId
+    ? communityGoalsByChannelId[focusedChannelId] ?? undefined
+    : undefined;
+
+  const focusedChannelDrops = focusedChannelId
+    ? channelDropsCache[focusedChannelId]?.data ?? null
+    : null;
+
   const isSpotlightLayout = settings.bento_layout === "spotlight" && activeChannels.length > 1;
 
   const shellClasses = [
@@ -1128,6 +1672,14 @@ export const App: React.FC = () => {
                   )}
                   <span className="live-pulse-dot" />
                   <span>{info?.display_name ?? ch}</span>
+                  {!isCurrent && (unreadMentionsByChannel[ch] ?? 0) > 0 && (
+                    <span
+                      className="stream-tab-mention-badge mono"
+                      title={`${unreadMentionsByChannel[ch]} unread @mention(s) in #${ch}`}
+                    >
+                      @{unreadMentionsByChannel[ch]}
+                    </span>
+                  )}
                   <button
                     className="stream-tab-close"
                     onClick={(e) => {
@@ -1306,6 +1858,14 @@ export const App: React.FC = () => {
                       )}
                       {" "}in <strong className="mono">{pendingSwitch.secondsLeft}s</strong>
                     </span>
+                    {pendingSwitch.kind === "raid" && pendingSwitch.raidBonusJoined && (
+                      <span
+                        className="meta-chip matcha mono"
+                        title="Sent Twitch JoinRaid mutation — eligible for +250 Raid Channel Points"
+                      >
+                        +250 Raid Bonus
+                      </span>
+                    )}
                   </div>
                   <div className="autoswitch-actions">
                     <button
@@ -1423,6 +1983,23 @@ export const App: React.FC = () => {
                         {focusedInfo?.stream?.game_name && (
                           <span className="meta-chip">{focusedInfo.stream.game_name}</span>
                         )}
+                        {focusedChannelDrops?.drops_active && (
+                          <button
+                            id="btn-stream-drops-active"
+                            type="button"
+                            className="meta-chip drops-active-pill"
+                            onClick={() => setDropsOpen(true)}
+                            title={`Drops Active on this channel: ${focusedChannelDrops.campaigns
+                              .map((c) => c.name)
+                              .join(" · ")} — click to view Drops Tracker`}
+                          >
+                            <Gift size={11} />
+                            Drops Active
+                            {focusedChannelDrops.campaigns.length > 1
+                              ? ` (${focusedChannelDrops.campaigns.length})`
+                              : ""}
+                          </button>
+                        )}
                         <span className="meta-chip matcha">
                           Local Proxy · {strategyLabel(settings.active_strategy)}
                         </span>
@@ -1503,16 +2080,27 @@ export const App: React.FC = () => {
         isOfflineChannel={Boolean(archiveChannel && !effectiveChatInfo?.is_live)}
         chatBackfillEnabled={settings.chat_backfill_enabled}
         authSession={authSession}
+        webAuth={webAuth}
         preferNativeChat={settings.prefer_native_chat}
         channelPoints={archiveChannel || showingDiscover ? null : focusedPoints}
         watchSession={archiveChannel || showingDiscover ? null : focusedWatchSession}
         watchTrackingEnabled={settings.watch_streak_tracking}
+        activePrediction={focusedPrediction}
+        userPredictionBet={focusedUserPredictionBet}
+        liveChannelBalance={archiveChannel || showingDiscover ? null : focusedLiveBalance}
         onToggleChatMode={handleToggleChatMode}
         onCloseChat={() => setChatVisible(false)}
         onOpenAuth={() => setAuthOpen(true)}
         onOpenPointsDrawer={() => setPointsDrawerOpen(true)}
         onOpenFirstPartyRewards={() => handleOpenFirstPartyRewards(effectiveChatChannel ?? undefined)}
         onSessionUpdate={(s) => setAuthSession(s)}
+        onPredictionPlaced={(bet) =>
+          setUserPredictionsByEventId((prev) => ({ ...prev, [bet.eventId]: bet }))
+        }
+        onDismissPrediction={(eventId) =>
+          setDismissedPredictionIds((prev) => ({ ...prev, [eventId]: true }))
+        }
+        onBackgroundMention={handleBackgroundMention}
       />
 
       {/* Modals */}
@@ -1527,6 +2115,21 @@ export const App: React.FC = () => {
           webAuth={webAuth}
           settings={settings}
           activeChannels={activeChannels}
+          sessionEarnings={sessionEarnings}
+          liveCommunityGoals={focusedLiveGoals}
+          onGoalContributed={(cid, gid, amount) => {
+            setCommunityGoalsByChannelId((prev) => {
+              const base = prev[cid] ?? focusedPoints?.community_goals ?? [];
+              return {
+                ...prev,
+                [cid]: base.map((g) =>
+                  g.id === gid
+                    ? { ...g, points_contributed: g.points_contributed + amount }
+                    : g
+                ),
+              };
+            });
+          }}
           onClose={() => setPointsDrawerOpen(false)}
           onSaveSettings={handleSaveSettings}
           onOpenFirstPartyRewards={handleOpenFirstPartyRewards}
