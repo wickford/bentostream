@@ -61,6 +61,7 @@ export interface AppSettings {
   auto_claim_channel_points: boolean;
   auto_claim_drops: boolean;
   prefetch_low_latency: boolean;
+  ll_parts_origin: boolean;
   auto_claim_moments: boolean;
   mention_notifications_enabled: boolean;
 }

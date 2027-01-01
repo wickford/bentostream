@@ -21,10 +21,12 @@ import {
   Volume2,
   VolumeX,
   X,
+  Zap,
 } from "lucide-react";
-import { getHlsMasterUrl } from "../api/client";
+import { getHlsMasterUrl, releaseLlOrigin } from "../api/client";
 import { useMediaSurface } from "../hooks/useMediaSurface";
 import { loadHlsClass } from "../utils/hlsLoader";
+import { LiveLatencyGovernor } from "../utils/liveLatencyGovernor";
 import { BentoSelect } from "./BentoSelect";
 
 interface QualityLevel {
@@ -42,6 +44,7 @@ interface HlsPlayerProps {
   avatarUrl?: string | null;
   slotIndex: number;
   lowLatency: boolean;
+  llPartsOrigin?: boolean;
   isFocused: boolean;
   multiCount: number;
   theaterMode: boolean;
@@ -85,6 +88,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   avatarUrl = null,
   slotIndex,
   lowLatency,
+  llPartsOrigin = true,
   isFocused,
   multiCount,
   theaterMode,
@@ -105,9 +109,11 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   onTelemetry,
 }) => {
   const hlsRef = useRef<Hls | null>(null);
+  const governorRef = useRef<LiveLatencyGovernor | null>(null);
   const wasPlayingRef = useRef(false);
   const endedReportedRef = useRef(false);
   const integrityRetriedRef = useRef(false);
+  const adActiveRef = useRef(false);
   const lastMediaRecoveryAtRef = useRef<number>(0);
   const swappedAudioCodecAtRef = useRef<number>(0);
   const onStreamEndedRef = useRef(onStreamEnded);
@@ -123,6 +129,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const [audioOnly, setAudioOnly] = useState(false);
   const [ecoCapped, setEcoCapped] = useState(false);
   const [latencySec, setLatencySec] = useState<number | null>(null);
+  const [llOriginActive, setLlOriginActive] = useState(false);
   const [activeCodec, setActiveCodec] = useState<string>("");
   const [activeRes, setActiveRes] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
@@ -163,6 +170,8 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
 
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const isBufferingRef = useRef(isBuffering);
+  isBufferingRef.current = isBuffering;
 
   // Wake sleeping tile if channel changes or we drop back to single-stream view
   useEffect(() => {
@@ -279,6 +288,10 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
     const video = videoRef.current;
 
     const destroyExisting = () => {
+      if (governorRef.current) {
+        governorRef.current.stop();
+        governorRef.current = null;
+      }
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -287,6 +300,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
 
     if (sleeping) {
       destroyExisting();
+      releaseLlOrigin(channel);
       if (video) {
         video.pause();
         video.removeAttribute("src");
@@ -295,6 +309,8 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       setIsBuffering(false);
       setEcoCapped(false);
       setAdBanner(null);
+      setLlOriginActive(false);
+      adActiveRef.current = false;
       return;
     }
 
@@ -308,9 +324,11 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
     setHasCaptions(false);
     setCaptionsEnabled(false);
     setAdBanner(null);
+    setLlOriginActive(false);
     setRestrictedQualities([]);
     setTurboActive(false);
     setIsBuffering(false);
+    adActiveRef.current = false;
     wasPlayingRef.current = false;
     endedReportedRef.current = false;
     lastMediaRecoveryAtRef.current = 0;
@@ -331,17 +349,37 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       if (cancelled) return;
 
       if (HlsCtor.isSupported()) {
+        const wantLlOrigin = lowLatency && llPartsOrigin;
         const hls = new HlsCtor({
-          lowLatencyMode: lowLatency,
-          liveSyncDurationCount: lowLatency ? 2 : 3,
-          liveMaxLatencyDurationCount: lowLatency ? 5 : 8,
-          maxBufferLength: 16,
+          lowLatencyMode: wantLlOrigin,
+          // Seconds-based targets immune to Twitch's inflated #EXT-X-TARGETDURATION:6
+          liveSyncDuration: wantLlOrigin ? 2.0 : lowLatency ? 3.8 : 7.0,
+          liveMaxLatencyDuration: wantLlOrigin ? 8.0 : lowLatency ? 9.0 : 15.0,
+          // Delegate playbackRate nudging solely to LiveLatencyGovernor so hls.js never fights it
+          maxLiveSyncPlaybackRate: 1,
+          liveSyncOnStallIncrease: 0.5,
+          maxBufferLength: wantLlOrigin ? 14 : 16,
           backBufferLength: 10,
           enableWorker: true,
           // Keep manually selected quality (e.g. 1080p) strictly locked across transient CDN errors
           preserveManualLevelOnError: true,
         });
         hlsRef.current = hls;
+
+        const governor = new LiveLatencyGovernor(video, {
+          mode: wantLlOrigin ? "ll" : lowLatency ? "standard" : "disabled",
+          intervalMs: 500,
+          getLiveEdgeLagSec: () => {
+            const lat = hlsRef.current?.latency;
+            return typeof lat === "number" && Number.isFinite(lat) ? lat : null;
+          },
+          isAdActive: () => adActiveRef.current,
+          isBuffering: () => isBufferingRef.current,
+        });
+        governorRef.current = governor;
+        if (lowLatency) {
+          governor.start();
+        }
 
         hls.on(HlsCtor.Events.MANIFEST_LOADED, (_evt, data) => {
           if (cancelled) return;
@@ -399,6 +437,11 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           if (cancelled) return;
           const adAction = readXhrHeader(data.networkDetails, "x-bento-ad-action");
           const adSecsRaw = readXhrHeader(data.networkDetails, "x-bento-ad-break-secs");
+          const isLlOrigin = readXhrHeader(data.networkDetails, "x-bento-ll-origin") === "1";
+
+          adActiveRef.current = Boolean(adAction);
+          setLlOriginActive(isLlOrigin);
+
           if (adAction) {
             const parsedSecs = adSecsRaw ? Number(adSecsRaw) : NaN;
             setAdBanner({
@@ -408,6 +451,30 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           } else {
             setAdBanner(null);
           }
+
+          // Seamlessly align hls.js & LiveLatencyGovernor with whether this playlist came
+          // from our local LL-HLS CMAF Parts Origin or fell back to standard 2s segments.
+          if (lowLatency) {
+            if (isLlOrigin) {
+              if (!hls.lowLatencyMode) hls.lowLatencyMode = true;
+              if (hls.config.liveSyncDuration !== 1.8) {
+                hls.targetLatency = 1.8;
+              }
+              hls.config.liveMaxLatencyDuration = 6.0;
+              governorRef.current?.setMode("ll");
+            } else {
+              if (hls.lowLatencyMode) hls.lowLatencyMode = false;
+              if (hls.config.liveSyncDuration !== 3.8) {
+                hls.targetLatency = 3.8;
+              }
+              hls.config.liveMaxLatencyDuration = 9.0;
+              governorRef.current?.setMode("standard");
+            }
+          } else {
+            if (hls.lowLatencyMode) hls.lowLatencyMode = false;
+            governorRef.current?.setMode("disabled");
+          }
+
           // Twitch appends #EXT-X-ENDLIST when a broadcast ends -> data.details.live becomes false
           if (wasPlayingRef.current && data.details && data.details.live === false) {
             reportEndedOnce();
@@ -520,14 +587,15 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
         const rounded = Math.max(0, Math.round(hls.latency * 10) / 10);
         setLatencySec(rounded);
       }
-    }, 1500);
+    }, 1000);
 
     return () => {
       cancelled = true;
       window.clearInterval(latencyTimer);
       destroyExisting();
+      releaseLlOrigin(channel);
     };
-  }, [channel, lowLatency, reloadNonce, sleeping, setMuted, setIsBuffering, videoRef]);
+  }, [channel, lowLatency, llPartsOrigin, reloadNonce, sleeping, setMuted, setIsBuffering, videoRef]);
 
   const handleQualityChange = (idx: number) => {
     setCurrentLevel(idx);
@@ -732,6 +800,16 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
               </span>
             )}
           </button>
+          {!sleeping && llOriginActive && (
+            <span
+              className="meta-chip matcha mono tile-res-chip"
+              style={{ background: "rgba(18,21,25,0.86)", display: "inline-flex", alignItems: "center", gap: 3 }}
+              title="Ultra Low-Latency local CMAF Parts Origin active (~2s delay, automatic fallback on ad breaks or MPEG-TS)"
+            >
+              <Zap size={10} />
+              LL
+            </span>
+          )}
           {!sleeping && activeRes && (
             <span
               className="meta-chip mono tile-res-chip"

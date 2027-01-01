@@ -132,6 +132,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_claim_channel_points: true,
   auto_claim_drops: true,
   prefetch_low_latency: false,
+  ll_parts_origin: true,
   auto_claim_moments: true,
   mention_notifications_enabled: true,
 };
@@ -1906,6 +1907,7 @@ export const App: React.FC = () => {
                       avatarUrl={channelMap[ch]?.profile_image_url ?? null}
                       slotIndex={slotIndex}
                       lowLatency={settings.low_latency}
+                      llPartsOrigin={settings.ll_parts_origin}
                       isFocused={focusedChannel === ch}
                       multiCount={activeChannels.length}
                       theaterMode={theaterMode}

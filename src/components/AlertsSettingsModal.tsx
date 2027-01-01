@@ -278,7 +278,17 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
                 <Zap size={14} color="var(--accent-matcha)" />
                 Low-Latency HLS Streaming
               </span>
-              <span className="meta-chip matcha mono">~3–4.5s · Stable</span>
+              <span
+                className={`meta-chip mono ${
+                  settings.low_latency ? "matcha" : ""
+                }`}
+              >
+                {settings.low_latency
+                  ? settings.ll_parts_origin
+                    ? "~2s · CMAF Parts"
+                    : "~4s · Stable"
+                  : "Standard"}
+              </span>
             </div>
 
             <label className="points-toggle-row">
@@ -291,8 +301,33 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
                 }
               />
               <span>
-                Request Twitch low-latency HLS playlists (<code>fast_bread=true</code>) using
-                finalized 2s segments for smooth, artifact-free playback
+                Enable low-latency Twitch streams (<code>fast_bread=true</code>) with smooth
+                playback-rate sync (~3.8–5s baseline on all channels, no mid-stream seeks)
+              </span>
+            </label>
+
+            <label
+              className="points-toggle-row"
+              style={{
+                paddingLeft: 18,
+                opacity: settings.low_latency ? 1 : 0.55,
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={settings.ll_parts_origin}
+                disabled={saving || !settings.low_latency}
+                onChange={() =>
+                  patch({
+                    ll_parts_origin: !settings.ll_parts_origin,
+                    prefetch_low_latency: false,
+                  })
+                }
+              />
+              <span>
+                <strong>Ultra Low-Latency Parts Origin (~1.8–2.5s)</strong> — splits live CMAF
+                streams locally into ~105ms parts in a bounded RAM ring buffer (~4–6 MB/stream, 0 MB
+                when sleeping/closed), with automatic fallback for MPEG-TS channels &amp; ad breaks
               </span>
             </label>
           </div>

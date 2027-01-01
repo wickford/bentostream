@@ -66,6 +66,18 @@ export async function getVodMasterUrl(vodId: string): Promise<string> {
   return `${base}/api/hls/vod/${encodeURIComponent(vodId)}/master.m3u8?${params.toString()}`;
 }
 
+export async function releaseLlOrigin(channel: string): Promise<void> {
+  try {
+    const base = await resolveApiBase();
+    await fetch(
+      `${base}/api/hls/ll/channel/${encodeURIComponent(channel.toLowerCase())}`,
+      { method: "DELETE", keepalive: true }
+    );
+  } catch {
+    // Best-effort cleanup; backend idle reaper frees inactive origins automatically
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = await resolveApiBase();
   const resp = await fetch(`${base}${path}`, {

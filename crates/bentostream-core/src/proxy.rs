@@ -18,14 +18,18 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
+use crate::adblock::hls_rewriter::analyze_and_strip_media_playlist;
 use crate::adblock::manifest::ManifestManager;
 use crate::adblock::AdblockEngine;
 use crate::drops_points::{verify_web_auth_token, DropsPointsService};
 use crate::emotes::EmoteService;
+use crate::ll_origin::{
+    is_ll_origin_eligible, parse_upstream_media, LlOriginManager, ServePlaylistResult,
+};
 use crate::models::{
     AppSettings, AuthSession, ClientIntegrityRecord, DeviceAuthPollResult, Folder, FolderStore,
     HealthResponse, PublicAuthSession, PublicClientIntegrityStatus, PublicWebAuthSession,
-    WatchHeartbeatChannelReq, WebAuthSession,
+    StrategyKind, WatchHeartbeatChannelReq, WebAuthSession,
 };
 use crate::storage::{
     import_folders_json, move_channel, normalize_folder_store, normalize_login, remove_channel,
@@ -46,6 +50,7 @@ pub struct AppState {
     pub gql: TwitchGqlClient,
     pub oauth: TwitchOAuthClient,
     pub adblock: AdblockEngine,
+    pub ll_origins: LlOriginManager,
     pub emotes: EmoteService,
     pub watch_tracker: WatchTracker,
     pub drops_points: DropsPointsService,
@@ -64,6 +69,7 @@ impl AppState {
         let emotes = EmoteService::new(gql.http().clone());
         let watch_tracker = WatchTracker::new(gql.http().clone());
         let drops_points = DropsPointsService::new();
+        let ll_origins = LlOriginManager::new()?;
         let manifest_mgr = ManifestManager::load(
             storage.manifest_cache_path(),
             settings.remote_manifest_url.clone(),
@@ -80,6 +86,7 @@ impl AppState {
             gql,
             oauth,
             adblock,
+            ll_origins,
             emotes,
             watch_tracker,
             drops_points,
@@ -301,8 +308,15 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/adblock/route-a-script", get(route_a_script_handler))
         // Phase 0 Feasibility Diagnostics
         .route("/api/diagnostics/probe/{channel}", get(diagnostics_probe_handler))
-        // Local Ad-Filtering HLS Proxy (Live + VOD + Low-Latency Prefetch Segment Streamer)
+        // Local Ad-Filtering HLS Proxy (Live + VOD + Local LL-HLS CMAF Parts Origin)
         .route("/api/hls/vod/{vod_id}/master.m3u8", get(hls_vod_master_handler))
+        .route("/api/hls/ll/{stream_key}/playlist.m3u8", get(hls_ll_playlist_handler))
+        .route("/api/hls/ll/{stream_key}/part/{msn}/{idx}", get(hls_ll_part_handler))
+        .route("/api/hls/ll/{stream_key}/seg/{msn}", get(hls_ll_segment_handler))
+        .route(
+            "/api/hls/ll/channel/{channel}",
+            delete(hls_ll_release_channel_handler),
+        )
         .route("/api/hls/{channel}/master.m3u8", get(hls_master_handler))
         .route("/api/hls/media", get(hls_media_handler))
         .route("/api/hls/segment", get(hls_segment_handler))
@@ -1632,6 +1646,18 @@ struct HlsMediaQuery {
     channel: String,
     quality: Option<String>,
     u: String,
+    #[serde(rename = "_HLS_msn")]
+    hls_msn: Option<u64>,
+    #[serde(rename = "_HLS_part")]
+    hls_part: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct HlsLlPlaylistQuery {
+    #[serde(rename = "_HLS_msn")]
+    hls_msn: Option<u64>,
+    #[serde(rename = "_HLS_part")]
+    hls_part: Option<usize>,
 }
 
 async fn hls_media_handler(
@@ -1656,6 +1682,19 @@ async fn hls_media_handler(
     let quality = q.quality.unwrap_or_else(|| "source".to_string());
     let base_url = state.proxy_base_url().await;
     let integrity = state.active_integrity().await;
+    let ll_enabled = settings.low_latency && settings.ll_parts_origin;
+
+    // Hot path: if a healthy local LL-HLS CMAF Parts Origin is already running for this
+    // channel+variant, serve directly with RFC 8216bis blocking reload (zero extra upstream poll).
+    if ll_enabled {
+        if let Some(origin) = state.ll_origins.get_active(&q.channel, &upstream_url).await {
+            if let ServePlaylistResult::Ready(ll_m3u8) =
+                origin.serve_playlist(q.hls_msn, q.hls_part, &base_url).await
+            {
+                return m3u8_response(ll_m3u8, &[("x-bento-ll-origin", "1".to_string())]);
+            }
+        }
+    }
 
     match state
         .adblock
@@ -1671,6 +1710,48 @@ async fn hls_media_handler(
         .await
     {
         Ok(outcome) => {
+            // Cold start / post-ad recovery: if enabled and this is a clean, live CMAF playlist
+            // with Twitch prefetch hints, spawn our bounded local LL-HLS Parts Origin.
+            if ll_enabled && outcome.ad_action.is_none() {
+                let manifest = state.adblock.active_manifest().await;
+                let passthrough_ad = if matches!(settings.active_strategy, StrategyKind::Passthrough)
+                {
+                    analyze_and_strip_media_playlist(
+                        &outcome.playlist,
+                        &manifest.ad_detection,
+                        false,
+                    )
+                    .ad_detected
+                } else {
+                    false
+                };
+
+                let parsed = parse_upstream_media(&outcome.playlist, &upstream_url);
+                if is_ll_origin_eligible(&parsed, passthrough_ad) {
+                    if let Some(origin) = state
+                        .ll_origins
+                        .spawn_from_seed(
+                            &q.channel,
+                            &upstream_url,
+                            parsed,
+                            manifest.ad_detection,
+                        )
+                        .await
+                    {
+                        if origin.wait_ready(std::time::Duration::from_millis(1200)).await {
+                            if let ServePlaylistResult::Ready(ll_m3u8) =
+                                origin.serve_playlist(None, None, &base_url).await
+                            {
+                                return m3u8_response(
+                                    ll_m3u8,
+                                    &[("x-bento-ll-origin", "1".to_string())],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut extra: Vec<(&'static str, String)> = Vec::new();
             if let Some(action) = outcome.ad_action {
                 extra.push(("x-bento-ad-action", action));
@@ -1688,6 +1769,74 @@ async fn hls_media_handler(
         }
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
+}
+
+async fn hls_ll_playlist_handler(
+    State(state): State<AppState>,
+    Path(stream_key): Path<String>,
+    Query(q): Query<HlsLlPlaylistQuery>,
+) -> Response {
+    let Some(origin) = state.ll_origins.get_by_key(&stream_key).await else {
+        return json_error(StatusCode::NOT_FOUND, "LL-HLS origin not found");
+    };
+    let base_url = state.proxy_base_url().await;
+    match origin
+        .serve_playlist(q.hls_msn, q.hls_part, &base_url)
+        .await
+    {
+        ServePlaylistResult::Ready(m3u8) => {
+            m3u8_response(m3u8, &[("x-bento-ll-origin", "1".to_string())])
+        }
+        ServePlaylistResult::Fallback => {
+            json_error(StatusCode::SERVICE_UNAVAILABLE, "LL-HLS origin fell back")
+        }
+    }
+}
+
+async fn hls_ll_part_handler(
+    State(state): State<AppState>,
+    Path((stream_key, msn, idx)): Path<(String, u64, usize)>,
+) -> Response {
+    let Some(origin) = state.ll_origins.get_by_key(&stream_key).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(bytes) = origin.get_part_bytes(msn, idx).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=10"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn hls_ll_segment_handler(
+    State(state): State<AppState>,
+    Path((stream_key, msn)): Path<(String, u64)>,
+) -> Response {
+    let Some(origin) = state.ll_origins.get_by_key(&stream_key).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(bytes) = origin.get_segment_bytes(msn).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("video/mp4"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=10"),
+    );
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+async fn hls_ll_release_channel_handler(
+    State(state): State<AppState>,
+    Path(channel): Path<String>,
+) -> Response {
+    let released = state.ll_origins.release_channel(&channel).await;
+    Json(json!({ "released": released })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1758,7 +1907,7 @@ async fn hls_segment_handler(
     (StatusCode::OK, headers, body).into_response()
 }
 
-fn is_allowed_hls_upstream(raw: &str) -> bool {
+pub(crate) fn is_allowed_hls_upstream(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
@@ -2067,5 +2216,241 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn ll_hls_origin_end_to_end_parts_fallback_and_release_work() {
+        fn make_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let size = (8 + payload.len()) as u32;
+            let mut out = Vec::with_capacity(size as usize);
+            out.extend_from_slice(&size.to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+        fn make_full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.push(version);
+            body.push(((flags >> 16) & 0xff) as u8);
+            body.push(((flags >> 8) & 0xff) as u8);
+            body.push((flags & 0xff) as u8);
+            body.extend_from_slice(payload);
+            make_box(fourcc, &body)
+        }
+
+        // Build synthetic init.mp4 (track 1 video @ 90kHz)
+        let mut tkhd = vec![0u8; 20];
+        tkhd[8..12].copy_from_slice(&1u32.to_be_bytes());
+        let mut mdhd = vec![0u8; 16];
+        mdhd[8..12].copy_from_slice(&90_000u32.to_be_bytes());
+        let mut hdlr = vec![0u8; 12];
+        hdlr[4..8].copy_from_slice(b"vide");
+        let mut mdia = Vec::new();
+        mdia.extend_from_slice(&make_full_box(b"mdhd", 0, 0, &mdhd));
+        mdia.extend_from_slice(&make_full_box(b"hdlr", 0, 0, &hdlr));
+        let mut trak = Vec::new();
+        trak.extend_from_slice(&make_full_box(b"tkhd", 0, 3, &tkhd));
+        trak.extend_from_slice(&make_box(b"mdia", &mdia));
+        let mut init_mp4 = make_box(b"ftyp", b"iso5\x00\x00\x00\x01iso5cmfc");
+        init_mp4.extend_from_slice(&make_box(b"moov", &make_box(b"trak", &trak)));
+
+        // Build synthetic 2-part CMAF segment (each part 6 frames × 1500 / 90000 = 0.100s)
+        let build_part = |keyframe: bool, fill: u8| -> Vec<u8> {
+            let tfhd = make_full_box(b"tfhd", 0, 0x020000, &1u32.to_be_bytes());
+            let mut trun_body = Vec::new();
+            trun_body.extend_from_slice(&6u32.to_be_bytes());
+            let fsf: u32 = if keyframe { 0x0200_0000 } else { 0x0101_0000 };
+            trun_body.extend_from_slice(&fsf.to_be_bytes());
+            for _ in 0..6 {
+                trun_body.extend_from_slice(&1500u32.to_be_bytes());
+            }
+            let trun = make_full_box(b"trun", 0, 0x000104, &trun_body);
+            let mut traf = Vec::new();
+            traf.extend_from_slice(&tfhd);
+            traf.extend_from_slice(&trun);
+            let mut out = make_box(b"moof", &make_box(b"traf", &traf));
+            out.extend_from_slice(&make_box(b"mdat", &vec![fill; 64]));
+            out
+        };
+        let p0 = build_part(true, 0x11);
+        let p1 = build_part(false, 0x22);
+        let mut seg102 = Vec::new();
+        seg102.extend_from_slice(&p0);
+        seg102.extend_from_slice(&p1);
+
+        // Start mock loopback CMAF + MPEG-TS upstream server
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = mock_listener.local_addr().unwrap().port();
+        let mock_base = format!("http://127.0.0.1:{}", mock_port);
+
+        let cmaf_playlist = format!(
+            "#EXTM3U\n\
+             #EXT-X-VERSION:7\n\
+             #EXT-X-TARGETDURATION:6\n\
+             #EXT-X-MEDIA-SEQUENCE:100\n\
+             #EXT-X-MAP:URI=\"{base}/init.mp4\"\n\
+             #EXTINF:2.000,live\n\
+             {base}/seg100.mp4\n\
+             #EXTINF:2.000,live\n\
+             {base}/seg101.mp4\n\
+             #EXT-X-TWITCH-PREFETCH:{base}/seg102.mp4\n",
+            base = mock_base
+        );
+        let ts_playlist = format!(
+            "#EXTM3U\n\
+             #EXT-X-VERSION:3\n\
+             #EXT-X-TARGETDURATION:6\n\
+             #EXT-X-MEDIA-SEQUENCE:200\n\
+             #EXTINF:2.000,live\n\
+             {base}/seg200.ts\n\
+             #EXT-X-TWITCH-PREFETCH:{base}/seg201.ts\n",
+            base = mock_base
+        );
+
+        let init_clone = init_mp4.clone();
+        let seg102_clone = seg102.clone();
+        let mock_router = Router::new()
+            .route(
+                "/cmaf.m3u8",
+                get(move || {
+                    let body = cmaf_playlist.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/ts.m3u8",
+                get(move || {
+                    let body = ts_playlist.clone();
+                    async move { body }
+                }),
+            )
+            .route(
+                "/init.mp4",
+                get(move || {
+                    let b = init_clone.clone();
+                    async move { b }
+                }),
+            )
+            .route(
+                "/seg102.mp4",
+                get(move || {
+                    let b = seg102_clone.clone();
+                    async move { b }
+                }),
+            );
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_router).await;
+        });
+
+        let dir = tempdir().unwrap();
+        let storage = AppStorage::new(dir.path().to_path_buf()).unwrap();
+        let state = AppState::initialize(storage).unwrap();
+        *state.proxy_port.write().await = 14280;
+        let app = build_api_router(state.clone(), None);
+
+        // 1. CMAF stream activates LL-HLS Parts Origin on first request
+        let cmaf_url = format!("{}/cmaf.m3u8", mock_base);
+        let encoded_cmaf = URL_SAFE_NO_PAD.encode(cmaf_url.as_bytes());
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/hls/media?channel=lltest&quality=1080p60&u={}",
+                        encoded_cmaf
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-bento-ll-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let body_bytes = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let playlist_text = String::from_utf8(body_bytes.to_vec()).unwrap();
+        assert!(playlist_text.contains("#EXT-X-VERSION:9"));
+        assert!(playlist_text.contains("CAN-BLOCK-RELOAD=YES"));
+        assert!(playlist_text.contains("#EXT-X-PART:DURATION=0.10000"));
+        assert!(playlist_text.contains("/part/102/0"));
+
+        // 2. Fetch part 102/0 directly from memory ring buffer
+        let key = crate::ll_origin::LlOriginManager::stream_key("lltest", &cmaf_url);
+        let part_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/hls/ll/{}/part/102/0", key))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(part_resp.status(), StatusCode::OK);
+        assert_eq!(
+            part_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        let part_bytes = axum::body::to_bytes(part_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(part_bytes.as_ref(), p0.as_slice());
+
+        // 3. MPEG-TS channel automatically stays on standard clean HLS (no LL header)
+        let ts_url = format!("{}/ts.m3u8", mock_base);
+        let encoded_ts = URL_SAFE_NO_PAD.encode(ts_url.as_bytes());
+        let ts_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/hls/media?channel=tschan&quality=720p&u={}",
+                        encoded_ts
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ts_resp.status(), StatusCode::OK);
+        assert!(ts_resp.headers().get("x-bento-ll-origin").is_none());
+
+        // 4. DELETE /api/hls/ll/channel/lltest releases origin RAM immediately
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/hls/ll/channel/lltest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        assert_eq!(state.ll_origins.active_count().await, 0);
+
+        // Subsequent part request returns 404 after release
+        let gone_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/hls/ll/{}/part/102/0", key))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gone_resp.status(), StatusCode::NOT_FOUND);
+
+        mock_task.abort();
     }
 }
