@@ -375,7 +375,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           }
         }}
       >
-        <div className="player-ctrl-group">
+        <div className="player-ctrl-group player-ctrl-group--left">
           {multiCount > 1 && onStartTileDrag && (
             <button
               type="button"
@@ -393,26 +393,30 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           )}
           <button className="live-edge-btn" onClick={jumpToLiveEdge} title="Jump to live edge">
             <span className="live-pulse-dot" />
-            <span>{displayName ?? channel}</span>
+            <span className="tile-channel-name">{displayName ?? channel}</span>
             {latencySec !== null && (
-              <span style={{ color: "var(--ink-secondary)" }}>{latencySec.toFixed(1)}s</span>
+              <span className="tile-latency-text" style={{ color: "var(--ink-secondary)" }}>
+                {latencySec.toFixed(1)}s
+              </span>
             )}
           </button>
           {activeRes && (
-            <span className="meta-chip mono" style={{ background: "rgba(18,21,25,0.82)" }}>
+            <span
+              className="meta-chip mono tile-res-chip"
+              style={{ background: "rgba(18,21,25,0.82)" }}
+            >
               {activeRes}
               {activeCodec ? ` · ${activeCodec}` : ""}
             </span>
           )}
         </div>
 
-        <div className="player-ctrl-group">
+        <div className="player-ctrl-group player-ctrl-group--right">
           {multiCount > 1 && onMoveSlot && (
             <div className="tile-nudge-group" onClick={(e) => e.stopPropagation()}>
               <button
                 type="button"
-                className="player-btn"
-                style={{ padding: "0 6px" }}
+                className="player-btn tile-nudge-btn"
                 disabled={slotIndex === 0}
                 onClick={() => onMoveSlot(-1)}
                 title="Move stream earlier in Bento grid"
@@ -421,8 +425,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
               </button>
               <button
                 type="button"
-                className="player-btn"
-                style={{ padding: "0 6px" }}
+                className="player-btn tile-nudge-btn"
                 disabled={slotIndex >= multiCount - 1}
                 onClick={() => onMoveSlot(1)}
                 title="Move stream later in Bento grid"
@@ -437,7 +440,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
             title="Rotate clean stream token & reload HLS"
           >
             <RefreshCw size={13} />
-            {multiCount <= 2 ? "Refresh Token" : ""}
+            <span className="tile-refresh-label">Refresh Token</span>
           </button>
           {onClose && multiCount > 1 && (
             <button className="player-btn" onClick={onClose} title="Remove from Bento grid">
@@ -448,7 +451,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       </div>
 
       <div className="player-overlay-bottom" onClick={(e) => e.stopPropagation()}>
-        <div className="player-ctrl-group">
+        <div className="player-ctrl-group player-ctrl-group--left">
           <button className="player-btn" onClick={togglePlay} title={paused ? "Play" : "Pause"}>
             {paused ? <Play size={15} /> : <Pause size={15} />}
           </button>
@@ -475,11 +478,11 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           />
         </div>
 
-        <div className="player-ctrl-group">
+        <div className="player-ctrl-group player-ctrl-group--right">
           <BentoSelect
             variant="player"
             direction="up"
-            align="right"
+            align="left"
             ariaLabel="Stream quality"
             value={String(currentLevel)}
             onChange={(val) => handleQualityChange(Number(val))}
