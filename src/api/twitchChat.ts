@@ -17,6 +17,14 @@ export interface ChatConnectionOptions {
   token?: string | null;
   onMessage: (msg: ChatMessage) => void;
   onStateChange: (state: "connecting" | "connected" | "disconnected") => void;
+  onAuthFailed?: (reason: string) => void;
+}
+
+export interface ParsedNotice {
+  msgId?: string;
+  target: string;
+  text: string;
+  isAuthFailure: boolean;
 }
 
 const FALLBACK_COLORS = [
@@ -38,31 +46,55 @@ function deterministicColor(name: string): string {
   return FALLBACK_COLORS[Math.abs(hash) % FALLBACK_COLORS.length];
 }
 
-export function parseIrcLine(rawLine: string): ChatMessage | null {
-  let idx = 0;
+function splitTagsAndBody(rawLine: string): { tags: Record<string, string>; body: string } {
   const tags: Record<string, string> = {};
-
-  if (rawLine.startsWith("@")) {
-    const spaceIdx = rawLine.indexOf(" ");
-    if (spaceIdx === -1) return null;
-    const rawTags = rawLine.slice(1, spaceIdx);
-    for (const pair of rawTags.split(";")) {
-      const eq = pair.indexOf("=");
-      if (eq !== -1) {
-        const k = pair.slice(0, eq);
-        const v = pair
-          .slice(eq + 1)
-          .replace(/\\s/g, " ")
-          .replace(/\\:/g, ";")
-          .replace(/\\\\/g, "\\");
-        tags[k] = v;
-      }
-    }
-    idx = spaceIdx + 1;
+  if (!rawLine.startsWith("@")) {
+    return { tags, body: rawLine };
   }
+  const spaceIdx = rawLine.indexOf(" ");
+  if (spaceIdx === -1) return { tags, body: "" };
+  const rawTags = rawLine.slice(1, spaceIdx);
+  for (const pair of rawTags.split(";")) {
+    const eq = pair.indexOf("=");
+    if (eq !== -1) {
+      const k = pair.slice(0, eq);
+      const v = pair
+        .slice(eq + 1)
+        .replace(/\\s/g, " ")
+        .replace(/\\:/g, ";")
+        .replace(/\\\\/g, "\\");
+      tags[k] = v;
+    }
+  }
+  return { tags, body: rawLine.slice(spaceIdx + 1) };
+}
 
-  const rest = rawLine.slice(idx);
-  const privmsgMatch = rest.match(/^:([^!\s]+)![^\s]+ PRIVMSG #[^\s]+ :(.*)$/);
+export function parseIrcNotice(rawLine: string): ParsedNotice | null {
+  const { tags, body } = splitTagsAndBody(rawLine);
+  const match = body.match(/^:tmi\.twitch\.tv NOTICE ([^\s]+) :(.*)$/);
+  if (!match) return null;
+  const target = match[1];
+  const text = match[2].trim();
+  const lower = text.toLowerCase();
+  const isAuthFailure =
+    target === "*" &&
+    (lower.includes("login authentication failed") ||
+      lower.includes("improperly formatted auth") ||
+      lower.includes("invalid nick") ||
+      lower.includes("login unsuccessful"));
+  return {
+    msgId: tags["msg-id"] || undefined,
+    target,
+    text,
+    isAuthFailure,
+  };
+}
+
+export function parseIrcLine(rawLine: string): ChatMessage | null {
+  const { tags, body } = splitTagsAndBody(rawLine);
+  if (!body) return null;
+
+  const privmsgMatch = body.match(/^:([^!\s]+)![^\s]+ PRIVMSG #[^\s]+ :(.*)$/);
   if (!privmsgMatch) return null;
 
   const username = privmsgMatch[1];
@@ -96,6 +128,8 @@ export function parseIrcLine(rawLine: string): ChatMessage | null {
 export class TwitchIrcClient {
   private ws: WebSocket | null = null;
   private closed = false;
+  private authRejected = false;
+  private joined = false;
   private reconnectTimer: number | null = null;
   private opts: ChatConnectionOptions;
 
@@ -103,8 +137,14 @@ export class TwitchIrcClient {
     this.opts = opts;
   }
 
+  isAuthenticated(): boolean {
+    return Boolean(this.opts.token && this.opts.login && !this.authRejected && this.joined);
+  }
+
   connect(): void {
     this.closed = false;
+    this.authRejected = false;
+    this.joined = false;
     this.opts.onStateChange("connecting");
 
     const ws = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
@@ -125,19 +165,76 @@ export class TwitchIrcClient {
         ws.send(`NICK justinfan${anonId}`);
       }
       ws.send(`JOIN #${this.opts.channel.toLowerCase()}`);
-      this.opts.onStateChange("connected");
     };
 
     ws.onmessage = (event) => {
       const payload = typeof event.data === "string" ? event.data : "";
       for (const raw of payload.split("\r\n")) {
         if (!raw) continue;
+
         if (raw.startsWith("PING")) {
           ws.send(raw.replace("PING", "PONG"));
           continue;
         }
+
+        const { body } = splitTagsAndBody(raw);
+
+        // Twitch server requested graceful reconnect
+        if (body.startsWith(":tmi.twitch.tv RECONNECT")) {
+          ws.close();
+          continue;
+        }
+
+        // Welcome (001) or JOIN confirmation means auth & channel join actually succeeded
+        if (
+          body.includes(" 001 ") ||
+          body.includes(` JOIN #${this.opts.channel.toLowerCase()}`)
+        ) {
+          if (!this.joined) {
+            this.joined = true;
+            this.opts.onStateChange("connected");
+          }
+          continue;
+        }
+
+        // Parse Twitch NOTICE (auth failures, followers-only, sub-only, AutoMod, etc.)
+        const notice = parseIrcNotice(raw);
+        if (notice) {
+          if (notice.isAuthFailure) {
+            this.authRejected = true;
+            this.joined = false;
+            this.closed = true;
+            this.opts.onStateChange("disconnected");
+            try {
+              ws.close();
+            } catch {
+              // ignore
+            }
+            this.opts.onAuthFailed?.(notice.text);
+            return;
+          }
+          if (notice.text) {
+            this.opts.onMessage({
+              id: `notice-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              username: "twitch",
+              displayName: "Twitch",
+              color: "#f0a738",
+              badges: [],
+              text: notice.text,
+              isAction: false,
+              timestamp: Date.now(),
+              isSystem: true,
+            });
+          }
+          continue;
+        }
+
         const parsed = parseIrcLine(raw);
         if (parsed) {
+          if (!this.joined) {
+            this.joined = true;
+            this.opts.onStateChange("connected");
+          }
           this.opts.onMessage(parsed);
         }
       }
@@ -148,8 +245,9 @@ export class TwitchIrcClient {
     };
 
     ws.onclose = () => {
+      this.joined = false;
       this.opts.onStateChange("disconnected");
-      if (!this.closed) {
+      if (!this.closed && !this.authRejected) {
         this.reconnectTimer = window.setTimeout(() => this.connect(), 3000);
       }
     };
@@ -157,7 +255,7 @@ export class TwitchIrcClient {
 
   sendMessage(text: string): boolean {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
-    if (!this.opts.token || !this.opts.login) return false;
+    if (!this.opts.token || !this.opts.login || this.authRejected || !this.joined) return false;
     const clean = text.replace(/[\r\n]+/g, " ").trim();
     if (!clean) return false;
     this.ws.send(`PRIVMSG #${this.opts.channel.toLowerCase()} :${clean}`);
@@ -176,6 +274,7 @@ export class TwitchIrcClient {
 
   disconnect(): void {
     this.closed = true;
+    this.joined = false;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

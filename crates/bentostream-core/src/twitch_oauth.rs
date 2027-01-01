@@ -7,6 +7,7 @@ use crate::models::{AuthSession, DeviceAuthStart};
 
 const TWITCH_DEVICE_ENDPOINT: &str = "https://id.twitch.tv/oauth2/device";
 const TWITCH_TOKEN_ENDPOINT: &str = "https://id.twitch.tv/oauth2/token";
+const TWITCH_VALIDATE_ENDPOINT: &str = "https://id.twitch.tv/oauth2/validate";
 const TWITCH_HELIX_USERS: &str = "https://api.twitch.tv/helix/users";
 const TWITCH_HELIX_FOLLOWED: &str = "https://api.twitch.tv/helix/channels/followed";
 
@@ -29,7 +30,17 @@ struct DeviceStartResp {
 #[derive(Debug, Deserialize)]
 struct TokenSuccessResp {
     access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
     scope: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ValidateSuccessResp {
+    #[serde(default)]
+    expires_in: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,11 +153,18 @@ impl TwitchOAuthClient {
 
         if status.is_success() {
             let tok: TokenSuccessResp = serde_json::from_str(&text)?;
+            let now = Utc::now();
+            let expires_at = tok
+                .expires_in
+                .filter(|&s| s > 0)
+                .map(|secs| now + chrono::Duration::seconds(secs));
             let user = self
                 .fetch_current_user(client_id.trim(), &tok.access_token)
                 .await?;
             return Ok(PollOutcome::Authorized(AuthSession {
                 access_token: tok.access_token,
+                refresh_token: tok.refresh_token,
+                expires_at,
                 user_id: user.id,
                 login: user.login.to_lowercase(),
                 display_name: user.display_name,
@@ -154,7 +172,7 @@ impl TwitchOAuthClient {
                 scopes: tok.scope.unwrap_or_else(|| {
                     DEFAULT_SCOPES.split_whitespace().map(|s| s.to_string()).collect()
                 }),
-                obtained_at: Utc::now(),
+                obtained_at: now,
             }));
         }
 
@@ -170,6 +188,94 @@ impl TwitchOAuthClient {
         } else {
             Ok(PollOutcome::Error(msg))
         }
+    }
+
+    /// Validates an access token against Twitch's /oauth2/validate endpoint.
+    /// Returns `Ok(Some(expires_in_secs))` when valid, or `Ok(None)` when expired/revoked (HTTP 401).
+    pub async fn validate_token(&self, access_token: &str) -> Result<Option<i64>> {
+        let resp = self
+            .http
+            .get(TWITCH_VALIDATE_ENDPOINT)
+            .header("Authorization", format!("OAuth {}", access_token))
+            .send()
+            .await
+            .context("failed to contact Twitch OAuth validate endpoint")?;
+
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "Twitch OAuth validate returned HTTP {}",
+                resp.status()
+            ));
+        }
+
+        let body = resp.text().await?;
+        let parsed: ValidateSuccessResp = serde_json::from_str(&body)
+            .context("failed to parse Twitch validate response")?;
+        Ok(Some(parsed.expires_in))
+    }
+
+    /// Exchanges a stored refresh_token for a fresh access_token + rotated refresh_token.
+    /// Works with Public Twitch Device Code apps without a client secret.
+    pub async fn refresh_session(
+        &self,
+        client_id: &str,
+        session: &AuthSession,
+    ) -> Result<AuthSession> {
+        let refresh_tok = session
+            .refresh_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| anyhow!("No refresh token available; please reconnect Twitch."))?;
+
+        let trimmed_cid = client_id.trim();
+        if trimmed_cid.is_empty() {
+            return Err(anyhow!("Twitch Client ID is missing; cannot refresh session."));
+        }
+
+        let resp = self
+            .http
+            .post(TWITCH_TOKEN_ENDPOINT)
+            .form(&[
+                ("client_id", trimmed_cid),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh_tok),
+            ])
+            .send()
+            .await
+            .context("failed to contact Twitch OAuth refresh endpoint")?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Twitch OAuth refresh failed (HTTP {}): {}",
+                status,
+                text
+            ));
+        }
+
+        let tok: TokenSuccessResp = serde_json::from_str(&text)
+            .context("failed to parse Twitch refresh response")?;
+        let now = Utc::now();
+        let expires_at = tok
+            .expires_in
+            .filter(|&s| s > 0)
+            .map(|secs| now + chrono::Duration::seconds(secs));
+
+        Ok(AuthSession {
+            access_token: tok.access_token,
+            refresh_token: tok.refresh_token.or_else(|| session.refresh_token.clone()),
+            expires_at,
+            user_id: session.user_id.clone(),
+            login: session.login.clone(),
+            display_name: session.display_name.clone(),
+            profile_image_url: session.profile_image_url.clone(),
+            scopes: tok.scope.unwrap_or_else(|| session.scopes.clone()),
+            obtained_at: now,
+        })
     }
 
     async fn fetch_current_user(&self, client_id: &str, access_token: &str) -> Result<HelixUser> {

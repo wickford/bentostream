@@ -735,6 +735,7 @@ export const App: React.FC = () => {
           onToggleChatMode={handleToggleChatMode}
           onCloseChat={() => setChatVisible(false)}
           onOpenAuth={() => setAuthOpen(true)}
+          onSessionUpdate={(s) => setAuthSession(s)}
         />
       )}
 

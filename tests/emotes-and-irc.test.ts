@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseTwitchEmoteTag, tokenizeChatMessage } from "../src/api/emotes";
-import { parseIrcLine } from "../src/api/twitchChat";
+import { parseIrcLine, parseIrcNotice } from "../src/api/twitchChat";
 import type { EmoteItem } from "../src/types";
 
 describe("Twitch IRC parser", () => {
@@ -23,6 +23,20 @@ describe("Twitch IRC parser", () => {
     const parsed = parseIrcLine(raw);
     expect(parsed?.isAction).toBe(true);
     expect(parsed?.text).toBe("grabs popcorn");
+  });
+
+  it("detects Login authentication failed NOTICE and channel moderation NOTICE", () => {
+    const authFail = parseIrcNotice(":tmi.twitch.tv NOTICE * :Login authentication failed");
+    expect(authFail).not.toBeNull();
+    expect(authFail?.isAuthFailure).toBe(true);
+
+    const followersOnly = parseIrcNotice(
+      "@msg-id=msg_followersonly :tmi.twitch.tv NOTICE #quin69 :This room is in followers-only mode."
+    );
+    expect(followersOnly).not.toBeNull();
+    expect(followersOnly?.isAuthFailure).toBe(false);
+    expect(followersOnly?.msgId).toBe("msg_followersonly");
+    expect(followersOnly?.text).toBe("This room is in followers-only mode.");
   });
 });
 

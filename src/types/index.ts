@@ -56,6 +56,8 @@ export interface PublicAuthSession {
   profile_image_url: string | null;
   scopes: string[];
   obtained_at: string;
+  expires_at?: string | null;
+  needs_reauth?: boolean;
 }
 
 export interface LiveStreamInfo {
@@ -214,6 +216,13 @@ export interface HealthResponse {
 
 export interface IrcCredentials {
   authenticated: boolean;
+  expired?: boolean;
   login: string | null;
   token: string | null;
+}
+
+export interface RefreshAuthResponse {
+  refreshed: boolean;
+  expired: boolean;
+  session: PublicAuthSession | null;
 }

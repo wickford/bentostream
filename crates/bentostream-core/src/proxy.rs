@@ -76,6 +76,78 @@ impl AppState {
         let port = *self.proxy_port.read().await;
         format!("http://127.0.0.1:{}", port)
     }
+
+    /// Validates the stored Twitch OAuth token and transparently refreshes it if expired
+    /// or expiring within 5 minutes. Never silently returns a dead token to IRC or Helix.
+    pub async fn ensure_valid_auth(&self, force_validate: bool) -> AuthCheck {
+        let current = match self.auth.read().await.clone() {
+            Some(s) => s,
+            None => return AuthCheck::None,
+        };
+
+        let now = chrono::Utc::now();
+        let buffer = chrono::Duration::minutes(5);
+
+        match current.expires_at {
+            Some(exp) if !force_validate && exp > now + buffer => {
+                return AuthCheck::Valid(current);
+            }
+            Some(_) => {}
+            None => {
+                // Legacy session without expires_at or explicit forced validation
+                match self.oauth.validate_token(&current.access_token).await {
+                    Ok(Some(rem_secs)) if rem_secs > 300 => {
+                        let mut updated = current.clone();
+                        updated.expires_at = Some(now + chrono::Duration::seconds(rem_secs));
+                        let _ = self.storage.save_auth(&updated);
+                        *self.auth.write().await = Some(updated.clone());
+                        return AuthCheck::Valid(updated);
+                    }
+                    Ok(Some(_)) | Ok(None) => {}
+                    Err(e) => {
+                        tracing::warn!("Twitch OAuth validate error (keeping session): {}", e);
+                        if !force_validate {
+                            return AuthCheck::Valid(current);
+                        }
+                    }
+                }
+            }
+        }
+
+        let client_id = self
+            .settings
+            .read()
+            .await
+            .twitch_client_id
+            .clone()
+            .unwrap_or_default();
+
+        if current.refresh_token.is_some() && !client_id.trim().is_empty() {
+            match self.oauth.refresh_session(&client_id, &current).await {
+                Ok(refreshed) => {
+                    let _ = self.storage.save_auth(&refreshed);
+                    *self.auth.write().await = Some(refreshed.clone());
+                    tracing::info!(
+                        "Automatically refreshed Twitch OAuth token for @{}",
+                        refreshed.login
+                    );
+                    return AuthCheck::Valid(refreshed);
+                }
+                Err(e) => {
+                    tracing::warn!("Twitch OAuth token refresh failed: {}", e);
+                    return AuthCheck::Expired(current);
+                }
+            }
+        }
+
+        AuthCheck::Expired(current)
+    }
+}
+
+pub enum AuthCheck {
+    None,
+    Valid(AuthSession),
+    Expired(AuthSession),
 }
 
 pub struct RunningProxy {
@@ -110,6 +182,7 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         // Twitch OAuth Device Code Flow
         .route("/api/auth/session", get(get_auth_session).delete(clear_auth_session))
         .route("/api/auth/irc-credentials", get(get_irc_credentials))
+        .route("/api/auth/refresh", post(refresh_auth_handler))
         .route("/api/auth/device/start", post(start_device_auth))
         .route("/api/auth/device/poll", post(poll_device_auth))
         .route("/api/auth/sync-follows", post(sync_follows_handler))
@@ -517,29 +590,75 @@ async fn channel_emotes_handler(
 // --- Twitch OAuth Device Code Flow ---
 
 async fn get_auth_session(State(state): State<AppState>) -> Json<Option<PublicAuthSession>> {
-    let guard = state.auth.read().await;
-    Json(guard.as_ref().map(PublicAuthSession::from))
+    match state.ensure_valid_auth(false).await {
+        AuthCheck::None => Json(None),
+        AuthCheck::Valid(s) => Json(Some(PublicAuthSession::from(&s))),
+        AuthCheck::Expired(s) => {
+            let mut pub_s = PublicAuthSession::from(&s);
+            pub_s.needs_reauth = true;
+            Json(Some(pub_s))
+        }
+    }
 }
 
 #[derive(Serialize)]
 struct IrcCreds {
     authenticated: bool,
+    expired: bool,
     login: Option<String>,
     token: Option<String>,
 }
 
 async fn get_irc_credentials(State(state): State<AppState>) -> Json<IrcCreds> {
-    let guard = state.auth.read().await;
-    match guard.as_ref() {
-        Some(s) => Json(IrcCreds {
+    match state.ensure_valid_auth(false).await {
+        AuthCheck::Valid(s) => Json(IrcCreds {
             authenticated: true,
-            login: Some(s.login.clone()),
-            token: Some(s.access_token.clone()),
+            expired: false,
+            login: Some(s.login),
+            token: Some(s.access_token),
         }),
-        None => Json(IrcCreds {
+        AuthCheck::Expired(s) => Json(IrcCreds {
             authenticated: false,
+            expired: true,
+            login: Some(s.login),
+            token: None,
+        }),
+        AuthCheck::None => Json(IrcCreds {
+            authenticated: false,
+            expired: false,
             login: None,
             token: None,
+        }),
+    }
+}
+
+#[derive(Serialize)]
+struct RefreshAuthResp {
+    refreshed: bool,
+    expired: bool,
+    session: Option<PublicAuthSession>,
+}
+
+async fn refresh_auth_handler(State(state): State<AppState>) -> Json<RefreshAuthResp> {
+    match state.ensure_valid_auth(true).await {
+        AuthCheck::Valid(s) => Json(RefreshAuthResp {
+            refreshed: true,
+            expired: false,
+            session: Some(PublicAuthSession::from(&s)),
+        }),
+        AuthCheck::Expired(s) => {
+            let mut pub_s = PublicAuthSession::from(&s);
+            pub_s.needs_reauth = true;
+            Json(RefreshAuthResp {
+                refreshed: false,
+                expired: true,
+                session: Some(pub_s),
+            })
+        }
+        AuthCheck::None => Json(RefreshAuthResp {
+            refreshed: false,
+            expired: false,
+            session: None,
         }),
     }
 }
@@ -652,9 +771,17 @@ async fn sync_follows_handler(State(state): State<AppState>) -> Response {
         .twitch_client_id
         .clone()
         .unwrap_or_default();
-    let session = state.auth.read().await.clone();
-    let Some(session) = session else {
-        return json_error(StatusCode::UNAUTHORIZED, "Connect your Twitch account first.");
+    let session = match state.ensure_valid_auth(false).await {
+        AuthCheck::Valid(s) => s,
+        AuthCheck::Expired(_) => {
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "Your Twitch session expired. Please reconnect your Twitch account.",
+            );
+        }
+        AuthCheck::None => {
+            return json_error(StatusCode::UNAUTHORIZED, "Connect your Twitch account first.");
+        }
     };
 
     match state

@@ -122,6 +122,10 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthSession {
     pub access_token: String,
+    #[serde(default)]
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
     pub user_id: String,
     pub login: String,
     pub display_name: String,
@@ -138,6 +142,10 @@ pub struct PublicAuthSession {
     pub profile_image_url: Option<String>,
     pub scopes: Vec<String>,
     pub obtained_at: DateTime<Utc>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub needs_reauth: bool,
 }
 
 impl From<&AuthSession> for PublicAuthSession {
@@ -149,6 +157,8 @@ impl From<&AuthSession> for PublicAuthSession {
             profile_image_url: s.profile_image_url.clone(),
             scopes: s.scopes.clone(),
             obtained_at: s.obtained_at,
+            expires_at: s.expires_at,
+            needs_reauth: false,
         }
     }
 }

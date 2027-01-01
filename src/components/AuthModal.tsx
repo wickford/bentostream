@@ -121,7 +121,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           {statusMsg && <div className="notice-banner success">{statusMsg}</div>}
           {errorMsg && <div className="notice-banner error">{errorMsg}</div>}
 
-          {session ? (
+          {session && !session.needs_reauth ? (
             <div className="panel-section">
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                 {session.profile_image_url ? (
@@ -161,6 +161,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </div>
           ) : (
             <>
+              {session?.needs_reauth && (
+                <div className="notice-banner">
+                  Your previous Twitch login for <strong>@{session.login}</strong> expired. Sign in
+                  once below — BentoStream now stores a refresh token and renews your session
+                  automatically in the background.
+                </div>
+              )}
               <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
                 BentoStream uses <strong>OAuth 2.0 Device Code Flow (RFC 8628)</strong> so you log
                 in via your real system browser — completely avoiding Twitch&apos;s embedded browser

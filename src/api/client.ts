@@ -180,6 +180,14 @@ export const api = {
   // OAuth Device Code Flow
   getAuthSession: () => request<PublicAuthSession | null>("/api/auth/session"),
   getIrcCredentials: () => request<IrcCredentials>("/api/auth/irc-credentials"),
+  refreshAuth: () =>
+    request<{ refreshed: boolean; expired: boolean; session: PublicAuthSession | null }>(
+      "/api/auth/refresh",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    ),
   clearAuthSession: () => request<{ ok: boolean }>("/api/auth/session", { method: "DELETE" }),
   startDeviceAuth: (client_id?: string) =>
     request<DeviceAuthStart>("/api/auth/device/start", {

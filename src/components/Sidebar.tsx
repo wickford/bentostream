@@ -666,8 +666,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             {authSession ? (
               <>
-                <UserCheck size={13} color="var(--accent-matcha)" />
-                {authSession.display_name}
+                <UserCheck
+                  size={13}
+                  color={authSession.needs_reauth ? "var(--accent-amber)" : "var(--accent-matcha)"}
+                />
+                {authSession.needs_reauth ? "Reconnect" : authSession.display_name}
               </>
             ) : (
               <>
