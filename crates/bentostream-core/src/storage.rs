@@ -8,11 +8,15 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use uuid::Uuid;
 
-use crate::models::{AppSettings, AuthSession, Folder, FolderStore};
+use crate::models::{
+    AppSettings, AuthSession, ClientIntegrityRecord, Folder, FolderStore, WebAuthSession,
+};
 
 const FOLDERS_FILE: &str = "folders.json";
 const SETTINGS_FILE: &str = "settings.json";
 const AUTH_FILE: &str = "auth.json";
+const WEB_AUTH_FILE: &str = "web_auth.json";
+const CLIENT_INTEGRITY_FILE: &str = "client_integrity.json";
 const MANIFEST_CACHE_FILE: &str = "manifest-cache.json";
 
 #[derive(Debug, Clone)]
@@ -89,11 +93,53 @@ impl AppStorage {
     }
 
     pub fn save_auth(&self, session: &AuthSession) -> Result<()> {
-        write_json_atomic(&self.data_dir.join(AUTH_FILE), session)
+        write_secret_json_atomic(&self.data_dir.join(AUTH_FILE), session)
     }
 
     pub fn clear_auth(&self) -> Result<()> {
         let path = self.data_dir.join(AUTH_FILE);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn load_web_auth(&self) -> Result<Option<WebAuthSession>> {
+        let path = self.data_dir.join(WEB_AUTH_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let session: WebAuthSession = read_json(&path)?;
+        Ok(Some(session))
+    }
+
+    pub fn save_web_auth(&self, session: &WebAuthSession) -> Result<()> {
+        write_secret_json_atomic(&self.data_dir.join(WEB_AUTH_FILE), session)
+    }
+
+    pub fn clear_web_auth(&self) -> Result<()> {
+        let path = self.data_dir.join(WEB_AUTH_FILE);
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+        Ok(())
+    }
+
+    pub fn load_client_integrity(&self) -> Result<Option<ClientIntegrityRecord>> {
+        let path = self.data_dir.join(CLIENT_INTEGRITY_FILE);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let rec: ClientIntegrityRecord = read_json(&path)?;
+        Ok(Some(rec))
+    }
+
+    pub fn save_client_integrity(&self, rec: &ClientIntegrityRecord) -> Result<()> {
+        write_secret_json_atomic(&self.data_dir.join(CLIENT_INTEGRITY_FILE), rec)
+    }
+
+    pub fn clear_client_integrity(&self) -> Result<()> {
+        let path = self.data_dir.join(CLIENT_INTEGRITY_FILE);
         if path.exists() {
             fs::remove_file(&path)?;
         }
@@ -287,6 +333,21 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
+/// Writes sensitive local credentials atomically with restrictive owner-only permissions (0600 on Unix).
+pub fn write_secret_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(value)?;
+    fs::write(&tmp, json).with_context(|| format!("failed to write temp file {:?}", tmp))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, path)
+        .with_context(|| format!("failed to atomically replace {:?}", path))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +385,53 @@ mod tests {
         assert_eq!(cozy.channels, vec!["ludwig", "northernlion"]);
         let fav = imported.folders.iter().find(|f| f.name == "Favorites").unwrap();
         assert!(fav.channels.contains(&"xqc".to_string()));
+    }
+
+    #[test]
+    fn persists_web_auth_and_client_integrity_with_strict_perms() {
+        let dir = tempdir().unwrap();
+        let storage = AppStorage::new(dir.path().to_path_buf()).unwrap();
+
+        let web_sess = WebAuthSession {
+            auth_token: "secret_token_value_1234567890".to_string(),
+            user_id: "42".to_string(),
+            login: "tester".to_string(),
+            display_name: "Tester".to_string(),
+            has_turbo: true,
+            has_prime: false,
+            verified_at: Utc::now(),
+        };
+        storage.save_web_auth(&web_sess).unwrap();
+        let loaded_web = storage.load_web_auth().unwrap().unwrap();
+        assert_eq!(loaded_web.login, "tester");
+        assert!(loaded_web.has_turbo);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.path().join(WEB_AUTH_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        storage.clear_web_auth().unwrap();
+        assert!(storage.load_web_auth().unwrap().is_none());
+
+        let integrity = ClientIntegrityRecord {
+            token: "v4.public.test".to_string(),
+            device_id: "abcdef1234567890abcdef1234567890".to_string(),
+            user_agent: "Mozilla/5.0".to_string(),
+            expires_at_ms: Utc::now().timestamp_millis() + 3_600_000,
+            obtained_at: Utc::now(),
+        };
+        assert!(integrity.is_fresh());
+        storage.save_client_integrity(&integrity).unwrap();
+        let loaded_int = storage.load_client_integrity().unwrap().unwrap();
+        assert_eq!(loaded_int.device_id, integrity.device_id);
+        storage.clear_client_integrity().unwrap();
+        assert!(storage.load_client_integrity().unwrap().is_none());
     }
 }

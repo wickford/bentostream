@@ -42,6 +42,25 @@ export interface ChatConnectionOptions {
   onAuthFailed?: (reason: string) => void;
 }
 
+export interface RoomState {
+  emoteOnly: boolean;
+  subsOnly: boolean;
+  r9k: boolean;
+  slowSeconds: number;
+  followersOnlyMinutes: number | null;
+  roomId?: string;
+}
+
+export function emptyRoomState(): RoomState {
+  return {
+    emoteOnly: false,
+    subsOnly: false,
+    r9k: false,
+    slowSeconds: 0,
+    followersOnlyMinutes: null,
+  };
+}
+
 export interface ChatHubOptions {
   maxMessagesPerChannel?: number;
   flushIntervalMs?: number;
@@ -50,6 +69,7 @@ export interface ChatHubOptions {
     messages: ChatMessage[],
     lastReadMessageId: string | null
   ) => void;
+  onRoomStateChange?: (channel: string, state: RoomState) => void;
   onStateChange: (state: "connecting" | "connected" | "disconnected") => void;
   onAuthFailed?: (reason: string) => void;
 }
@@ -122,6 +142,43 @@ export function parseIrcNotice(rawLine: string): ParsedNotice | null {
     text,
     isAuthFailure,
   };
+}
+
+/**
+ * Parses a Twitch IRC `ROOMSTATE` frame (both full tag dumps on JOIN and single-tag
+ * live moderator deltas like `@slow=30 :tmi.twitch.tv ROOMSTATE #channel`).
+ */
+export function parseRoomStateLine(
+  rawLine: string
+): { channel: string; patch: Partial<RoomState> } | null {
+  const { tags, body } = splitTagsAndBody(rawLine);
+  const match = body.match(/^:tmi\.twitch\.tv ROOMSTATE #([^\s]+)/);
+  if (!match) return null;
+  const channel = match[1].toLowerCase();
+  const patch: Partial<RoomState> = {};
+
+  if ("emote-only" in tags) {
+    patch.emoteOnly = tags["emote-only"] === "1";
+  }
+  if ("subs-only" in tags) {
+    patch.subsOnly = tags["subs-only"] === "1";
+  }
+  if ("r9k" in tags) {
+    patch.r9k = tags["r9k"] === "1";
+  }
+  if ("slow" in tags) {
+    const secs = Number(tags["slow"]);
+    patch.slowSeconds = Number.isFinite(secs) && secs > 0 ? Math.floor(secs) : 0;
+  }
+  if ("followers-only" in tags) {
+    const mins = Number(tags["followers-only"]);
+    patch.followersOnlyMinutes = Number.isFinite(mins) && mins >= 0 ? Math.floor(mins) : null;
+  }
+  if (tags["room-id"]) {
+    patch.roomId = tags["room-id"];
+  }
+
+  return { channel, patch };
 }
 
 export function parseIrcLine(rawLine: string): ChatMessage | null {
@@ -293,6 +350,7 @@ export class TwitchChatHub {
   private sentJoins = new Set<string>();
   private joinedChannels = new Set<string>();
   private buffers = new Map<string, ChatMessage[]>();
+  private roomStates = new Map<string, RoomState>();
   private unreadCounts = new Map<string, number>();
   private lastReadMessageId = new Map<string, string>();
   private activeDividerId: string | null = null;
@@ -338,6 +396,7 @@ export class TwitchChatHub {
         this.sentJoins.delete(existing);
         this.joinedChannels.delete(existing);
         this.buffers.delete(existing);
+        this.roomStates.delete(existing);
         this.unreadCounts.delete(existing);
         this.lastReadMessageId.delete(existing);
         if (this.focusedChannel === existing) {
@@ -354,6 +413,7 @@ export class TwitchChatHub {
     for (const ch of nextSet) {
       if (!this.desiredChannels.has(ch)) {
         this.desiredChannels.add(ch);
+        this.roomStates.set(ch, emptyRoomState());
         this.buffers.set(ch, [
           {
             id: `sys-join-${ch}-${Date.now()}`,
@@ -437,6 +497,12 @@ export class TwitchChatHub {
 
     this.activeDividerId = dividerStillInBuffer ? savedLastRead : null;
     this.opts.onFocusedMessages(next, msgs, this.activeDividerId);
+    this.opts.onRoomStateChange?.(next, this.getRoomState(next));
+  }
+
+  getRoomState(channel: string): RoomState {
+    const existing = this.roomStates.get(channel.toLowerCase());
+    return existing ? { ...existing } : emptyRoomState();
   }
 
   getMessages(channel: string): ChatMessage[] {
@@ -610,6 +676,20 @@ export class TwitchChatHub {
       return;
     }
 
+    const roomStateUpdate = parseRoomStateLine(raw);
+    if (roomStateUpdate && this.desiredChannels.has(roomStateUpdate.channel)) {
+      const prev = this.roomStates.get(roomStateUpdate.channel) ?? emptyRoomState();
+      const nextState: RoomState = {
+        ...prev,
+        ...roomStateUpdate.patch,
+      };
+      this.roomStates.set(roomStateUpdate.channel, nextState);
+      if (roomStateUpdate.channel === this.focusedChannel) {
+        this.opts.onRoomStateChange?.(roomStateUpdate.channel, { ...nextState });
+      }
+      return;
+    }
+
     const notice = parseIrcNotice(raw);
     if (notice) {
       if (notice.isAuthFailure) {
@@ -671,6 +751,7 @@ export class TwitchChatHub {
     this.sentJoins.clear();
     this.joinedChannels.clear();
     this.buffers.clear();
+    this.roomStates.clear();
     this.unreadCounts.clear();
     this.lastReadMessageId.clear();
     this.focusedChannel = null;

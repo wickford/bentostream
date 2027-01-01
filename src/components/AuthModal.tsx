@@ -4,35 +4,49 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Crown,
   ExternalLink,
+  KeyRound,
   LogOut,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   UserCheck,
   X,
 } from "lucide-react";
-import { api, openExternalUrl } from "../api/client";
+import {
+  api,
+  captureTwitchWebCookie,
+  isTauriDesktop,
+  openExternalUrl,
+  openTwitchRewardsPanel,
+} from "../api/client";
 import type {
   AppSettings,
   AuthConfig,
   DeviceAuthStart,
   FolderStore,
   PublicAuthSession,
+  PublicWebAuthSession,
 } from "../types";
 
 interface AuthModalProps {
   settings: AppSettings;
   session: PublicAuthSession | null;
+  webAuth: PublicWebAuthSession | null;
   onClose: () => void;
   onSessionChange: (session: PublicAuthSession | null) => void;
+  onWebAuthChange: (webAuth: PublicWebAuthSession) => void;
   onFoldersSynced: (store: FolderStore, syncedCount: number) => void;
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({
   settings,
   session,
+  webAuth,
   onClose,
   onSessionChange,
+  onWebAuthChange,
   onFoldersSynced,
 }) => {
   const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
@@ -45,6 +59,10 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [webTokenInput, setWebTokenInput] = useState("");
+  const [showManualToken, setShowManualToken] = useState(!isTauriDesktop());
+  const [savingWebToken, setSavingWebToken] = useState(false);
+  const [capturingCookie, setCapturingCookie] = useState(false);
 
   const pollTimerRef = useRef<number | null>(null);
   const autoSyncRef = useRef(autoSyncFollows);
@@ -174,6 +192,54 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     await api.clearAuthSession();
     onSessionChange(null);
     setStatusMsg("Disconnected Twitch session.");
+  };
+
+  const handleSaveWebToken = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!webTokenInput.trim()) return;
+    setSavingWebToken(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await api.saveWebAuthToken(webTokenInput.trim());
+      onWebAuthChange(res);
+      setWebTokenInput("");
+      setStatusMsg(
+        `Verified first-party session for @${res.login}${res.has_turbo ? " (Twitch Turbo detected!)" : ""}.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to verify auth-token");
+    } finally {
+      setSavingWebToken(false);
+    }
+  };
+
+  const handleCaptureWebCookie = async () => {
+    setCapturingCookie(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await captureTwitchWebCookie();
+      onWebAuthChange(res);
+      setStatusMsg(
+        `Captured Twitch web session for @${res.login}${res.has_turbo ? " (Twitch Turbo detected!)" : ""}.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to capture Twitch cookie");
+    } finally {
+      setCapturingCookie(false);
+    }
+  };
+
+  const handleClearWebAuth = async () => {
+    setErrorMsg(null);
+    try {
+      const res = await api.clearWebAuthToken();
+      onWebAuthChange(res);
+      setStatusMsg("Cleared first-party Twitch web auth-token.");
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to clear auth-token");
+    }
   };
 
   const copyCode = async () => {
@@ -380,6 +446,120 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </div>
             </>
           )}
+
+          {/* Optional First-Party Web auth-token (Turbo, Sub-Only VODs, Auto-Claim Orbs, Drops) */}
+          <div className="panel-section">
+            <div className="panel-section-title">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <KeyRound size={14} color="var(--accent-amber)" />
+                Optional First-Party Web Session (auth-token)
+              </span>
+              {webAuth?.connected ? (
+                <span className="meta-chip matcha">Connected</span>
+              ) : (
+                <span className="meta-chip">Optional</span>
+              )}
+            </div>
+
+            {webAuth?.connected ? (
+              <>
+                <div style={{ fontSize: 12.5, color: "var(--ink-primary)", fontWeight: 600 }}>
+                  Signed in as @{webAuth.login}
+                </div>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  {webAuth.has_turbo && (
+                    <span className="meta-chip amber">
+                      <Crown size={11} /> Twitch Turbo Ad-Free
+                    </span>
+                  )}
+                  {webAuth.has_prime && <span className="meta-chip matcha">Prime</span>}
+                  <span className="meta-chip matcha">Sub-Only VODs ✓</span>
+                  <span className="meta-chip matcha">Auto-Claim +50 Orbs ✓</span>
+                  <span className="meta-chip matcha">Drops Inventory ✓</span>
+                </div>
+                <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+                  <button className="pill-btn" onClick={handleClearWebAuth}>
+                    <LogOut size={12} />
+                    Remove Web Session
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                  Unlocks native <strong>Twitch Turbo</strong> ad-free streams,{" "}
+                  <strong>subscriber-only VODs</strong>, background{" "}
+                  <strong>+50 Channel Points auto-claim</strong> &amp; balances leaderboard, and{" "}
+                  <strong>Drops Inventory / Auto-Claim</strong>. Stored locally on your machine with
+                  owner-only permissions (<code>0600</code>) and never sent to third parties.
+                </div>
+
+                {isTauriDesktop() && (
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="pill-btn primary"
+                      onClick={handleCaptureWebCookie}
+                      disabled={capturingCookie}
+                    >
+                      <Sparkles size={13} />
+                      {capturingCookie
+                        ? "Reading Twitch Session…"
+                        : "Capture from Docked Twitch Panel"}
+                    </button>
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      onClick={() => openTwitchRewardsPanel("twitch").catch(() => {})}
+                      title="Open Twitch web window so you can sign in once, then click Capture"
+                    >
+                      <ExternalLink size={12} />
+                      Open Twitch Sign-In
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  className="auth-advanced-toggle"
+                  onClick={() => setShowManualToken((v) => !v)}
+                >
+                  {showManualToken ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  <span>Paste Twitch auth-token cookie manually</span>
+                </button>
+
+                {showManualToken && (
+                  <form
+                    onSubmit={handleSaveWebToken}
+                    style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                  >
+                    <div style={{ fontSize: 11.5, color: "var(--ink-muted)", lineHeight: 1.45 }}>
+                      In your browser on <code>twitch.tv</code>, open DevTools → Application →
+                      Cookies → copy the <code>auth-token</code> value (30 chars) and paste below.
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <input
+                        id="input-web-auth-token"
+                        type="password"
+                        autoComplete="off"
+                        className="text-input"
+                        placeholder="Paste Twitch auth-token cookie…"
+                        value={webTokenInput}
+                        onChange={(e) => setWebTokenInput(e.target.value)}
+                      />
+                      <button
+                        type="submit"
+                        className="pill-btn primary"
+                        disabled={savingWebToken || !webTokenInput.trim()}
+                      >
+                        {savingWebToken ? "Verifying…" : "Verify & Save"}
+                      </button>
+                    </div>
+                  </form>
+                )}
+              </>
+            )}
+          </div>
         </div>
 
         <div className="modal-footer">

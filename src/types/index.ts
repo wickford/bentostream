@@ -53,6 +53,14 @@ export interface AppSettings {
   auto_downgrade_unfocused: boolean;
   audio_follows_focus: boolean;
   chat_backfill_enabled: boolean;
+  live_notifications_enabled: boolean;
+  live_notifications_sound: boolean;
+  live_notifications_folders: string[];
+  auto_switch_on_offline: boolean;
+  auto_follow_raids: boolean;
+  auto_claim_channel_points: boolean;
+  auto_claim_drops: boolean;
+  prefetch_low_latency: boolean;
 }
 
 export interface PublicAuthSession {
@@ -211,6 +219,7 @@ export interface AdblockStats {
   ad_segments_stripped: number;
   backup_swaps: number;
   external_proxy_hits: number;
+  prefetch_segments_promoted?: number;
   active_strategy: StrategyKind;
   recent_events: AdblockEvent[];
 }
@@ -346,4 +355,122 @@ export interface ChannelArchiveResponse {
 export interface RecentMessagesResponse {
   channel: string;
   messages: string[];
+}
+
+export interface PublicWebAuthSession {
+  connected: boolean;
+  user_id: string | null;
+  login: string | null;
+  display_name: string | null;
+  has_turbo: boolean;
+  has_prime: boolean;
+  verified_at: string | null;
+}
+
+export interface PublicClientIntegrityStatus {
+  has_token: boolean;
+  valid: boolean;
+  expires_at_ms: number | null;
+  remaining_seconds: number;
+  device_id_prefix: string | null;
+  obtained_at: string | null;
+}
+
+export interface ChannelPointsBalanceItem {
+  channel_id: string;
+  login: string;
+  display_name: string;
+  avatar_url: string | null;
+  balance: number;
+  points_name: string;
+  points_icon_url: string | null;
+  has_available_claim: boolean;
+  available_claim_id: string | null;
+  available_claim_points: number;
+  last_updated: string;
+}
+
+export interface PointsLeaderboardResponse {
+  authenticated: boolean;
+  total_balance: number;
+  session_orbs_claimed: number;
+  session_bonus_points: number;
+  channels: ChannelPointsBalanceItem[];
+}
+
+export interface AutoClaimOrbEvent {
+  channel_id: string;
+  login: string;
+  points_earned: number;
+  new_balance: number;
+  claimed_at: string;
+}
+
+export interface AutoClaimPointsResponse {
+  authenticated: boolean;
+  checked: number;
+  claimed: AutoClaimOrbEvent[];
+  session_orbs_claimed: number;
+  session_bonus_points: number;
+}
+
+export interface DropBenefitItem {
+  id: string;
+  name: string;
+  image_url: string | null;
+}
+
+export interface DropRewardProgress {
+  id: string;
+  name: string;
+  required_minutes: number;
+  current_minutes: number;
+  is_claimed: boolean;
+  drop_instance_id: string | null;
+  can_claim: boolean;
+  benefits: DropBenefitItem[];
+}
+
+export interface DropCampaignItem {
+  id: string;
+  name: string;
+  game_id: string;
+  game_name: string;
+  game_box_art_url: string | null;
+  status: string;
+  start_at: string;
+  end_at: string;
+  details_url: string | null;
+  account_link_url: string | null;
+  is_account_connected: boolean;
+  allowed_channels: string[];
+  drops: DropRewardProgress[];
+}
+
+export interface DropsLiveStreamItem {
+  channel_id: string;
+  login: string;
+  display_name: string;
+  avatar_url: string | null;
+  title: string;
+  viewers_count: number;
+  game_id: string | null;
+  game_name: string;
+  game_box_art_url: string | null;
+}
+
+export interface DropsOverviewResponse {
+  web_auth_connected: boolean;
+  active_campaigns: DropCampaignItem[];
+  in_progress_campaigns: DropCampaignItem[];
+  live_drops_streams: DropsLiveStreamItem[];
+  session_drops_claimed: number;
+  fetched_at: string;
+}
+
+export interface ClaimDropResult {
+  drop_instance_id: string;
+  status: string;
+  claimed: boolean;
+  message: string;
 }

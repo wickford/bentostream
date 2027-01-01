@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Bell,
   Check,
   ChevronDown,
   ChevronRight,
@@ -9,6 +10,7 @@ import {
   EyeOff,
   FolderInput,
   FolderPlus,
+  Gift,
   GripVertical,
   LayoutGrid,
   PanelLeftClose,
@@ -45,6 +47,7 @@ interface SidebarProps {
   refreshing: boolean;
   authSession: PublicAuthSession | null;
   adblockStatus: AdblockStatusResponse | null;
+  claimableDropsCount?: number;
   onSelectChannel: (login: string) => void;
   onAddToMultiView: (login: string) => void;
   onOpenDiscover: () => void;
@@ -61,6 +64,8 @@ interface SidebarProps {
   onOpenAdblockModal: () => void;
   onOpenAuthModal: () => void;
   onOpenDiagnosticsModal: () => void;
+  onOpenDropsModal: () => void;
+  onOpenAlertsModal: () => void;
 }
 
 interface PointerDragState {
@@ -102,6 +107,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   refreshing,
   authSession,
   adblockStatus,
+  claimableDropsCount = 0,
   onSelectChannel,
   onAddToMultiView,
   onOpenDiscover,
@@ -118,6 +124,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenAdblockModal,
   onOpenAuthModal,
   onOpenDiagnosticsModal,
+  onOpenDropsModal,
+  onOpenAlertsModal,
 }) => {
   const [filterText, setFilterText] = useState("");
   const [dragState, setDragState] = useState<PointerDragState | null>(null);
@@ -405,6 +413,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
           })}
         </div>
         <div className="sidebar-footer" style={{ alignItems: "center" }}>
+          <button
+            className="icon-btn"
+            onClick={onOpenDropsModal}
+            title={
+              claimableDropsCount > 0
+                ? `Twitch Drops (${claimableDropsCount} ready to claim)`
+                : "Twitch Drops Tracker"
+            }
+          >
+            <Gift
+              size={17}
+              color={claimableDropsCount > 0 ? "var(--accent-matcha)" : undefined}
+            />
+          </button>
+          <button
+            className="icon-btn"
+            onClick={onOpenAlertsModal}
+            title="Live Alerts, Auto-Switch & Low Latency"
+          >
+            <Bell size={16} />
+          </button>
           <button className="icon-btn" onClick={onOpenAdblockModal} title="Ad-Block Shield">
             <ShieldCheck size={17} color="var(--accent-matcha)" />
           </button>
@@ -752,6 +781,33 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         <div className="footer-row">
           <button
+            id="btn-drops-tracker"
+            className="pill-btn flex-1"
+            onClick={onOpenDropsModal}
+            title="Track Twitch Drops campaigns, live Drops streams & auto-claim inventory"
+          >
+            <Gift
+              size={13}
+              color={claimableDropsCount > 0 ? "var(--accent-matcha)" : "var(--accent-amber)"}
+            />
+            <span>Drops</span>
+            {claimableDropsCount > 0 && (
+              <span className="drops-footer-badge">{claimableDropsCount}</span>
+            )}
+          </button>
+          <button
+            id="btn-alerts-settings"
+            className="pill-btn flex-1"
+            onClick={onOpenAlertsModal}
+            title="Live-now notifications, auto-switch/raid follow & low-latency prefetch"
+          >
+            <Bell size={13} color="var(--accent-vermilion)" />
+            <span>Alerts</span>
+          </button>
+        </div>
+
+        <div className="footer-row">
+          <button
             id="btn-auth-account"
             className="pill-btn flex-1"
             onClick={onOpenAuthModal}
@@ -783,7 +839,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             id="btn-diagnostics-lab"
             className="icon-btn"
             onClick={onOpenDiagnosticsModal}
-            title="Phase 0 Diagnostics & Codec Lab"
+            title="Phase 0 Diagnostics, Client-Integrity & Codec Lab"
           >
             <Activity size={15} />
           </button>

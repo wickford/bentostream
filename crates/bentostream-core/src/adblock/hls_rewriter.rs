@@ -432,6 +432,88 @@ pub fn analyze_and_strip_media_playlist(
     }
 }
 
+/// Promotes clean Twitch `#EXT-X-TWITCH-PREFETCH:` (and `#EXT-X-PREFETCH:`) hints at the
+/// live edge into playable `#EXTINF:` segments routed through BentoStream's local streaming
+/// segment proxy (`/api/hls/segment?u=...`), shaving ~2-3.5s off live stream latency.
+///
+/// Only call this on clean, ad-free playlists (`!ad_detected`). Returns the rewritten playlist
+/// and the ordered list of promoted upstream segment URLs.
+pub fn promote_prefetch_segments(
+    media_m3u8: &str,
+    proxy_base_url: &str,
+) -> (String, Vec<String>) {
+    let clean_base = proxy_base_url.trim_end_matches('/');
+    if clean_base.is_empty() {
+        return (media_m3u8.to_string(), Vec::new());
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut promoted_urls: Vec<String> = Vec::new();
+    let mut last_segment_date: Option<DateTime<Utc>> = None;
+    let mut last_segment_duration: f64 = 2.0;
+    let mut regular_dur_sum: f64 = 0.0;
+    let mut regular_dur_count: usize = 0;
+
+    for raw in media_m3u8.lines() {
+        let line = raw.trim_end_matches('\r');
+
+        if let Some(ts_str) = line.strip_prefix("#EXT-X-PROGRAM-DATE-TIME:") {
+            if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str.trim()) {
+                last_segment_date = Some(dt.with_timezone(&Utc));
+            }
+            out.push(line.to_string());
+            continue;
+        }
+
+        if line.starts_with("#EXTINF:") {
+            let dur = parse_extinf_duration(line).unwrap_or(2.0);
+            last_segment_duration = dur;
+            regular_dur_sum += dur;
+            regular_dur_count += 1;
+            out.push(line.to_string());
+            continue;
+        }
+
+        let prefetch_uri = line
+            .strip_prefix("#EXT-X-TWITCH-PREFETCH:")
+            .or_else(|| line.strip_prefix("#EXT-X-PREFETCH:"))
+            .map(str::trim);
+
+        if let Some(uri) = prefetch_uri {
+            if uri.starts_with("https://") || uri.starts_with("http://") {
+                let avg_dur = if regular_dur_count > 0 {
+                    (regular_dur_sum / (regular_dur_count as f64)).clamp(0.5, 4.0)
+                } else {
+                    last_segment_duration.clamp(0.5, 4.0)
+                };
+                if let Some(prev_dt) = last_segment_date {
+                    let next_dt =
+                        prev_dt + Duration::milliseconds((last_segment_duration * 1000.0) as i64);
+                    out.push(format!(
+                        "#EXT-X-PROGRAM-DATE-TIME:{}",
+                        next_dt.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+                    ));
+                    last_segment_date = Some(next_dt);
+                }
+                last_segment_duration = avg_dur;
+                let encoded = URL_SAFE_NO_PAD.encode(uri.as_bytes());
+                out.push(format!("#EXTINF:{:.3},live", avg_dur));
+                out.push(format!("{}/api/hls/segment?u={}", clean_base, encoded));
+                promoted_urls.push(uri.to_string());
+                continue;
+            }
+        }
+
+        out.push(line.to_string());
+    }
+
+    if promoted_urls.is_empty() {
+        (media_m3u8.to_string(), Vec::new())
+    } else {
+        (out.join("\n"), promoted_urls)
+    }
+}
+
 pub fn pick_matching_variant<'a>(
     variants: &'a [MasterVariant],
     desired_quality: &str,
@@ -673,5 +755,31 @@ https://cdn.ttvnw.net/v1/segment/clean2.ts
         assert!(res.playlist.contains("clean1.ts"));
         assert!(res.playlist.contains("clean2.ts"));
         assert!(res.playlist.contains("clean_prefetch.ts"));
+    }
+
+    #[test]
+    fn promotes_clean_twitch_prefetch_segments_preserving_sequence_alignment() {
+        let media = "\
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-MEDIA-SEQUENCE:200
+#EXT-X-PROGRAM-DATE-TIME:2027-01-01T18:00:00.000Z
+#EXTINF:2.000,live
+https://cdn.ttvnw.net/v1/segment/seg200.ts
+#EXT-X-PROGRAM-DATE-TIME:2027-01-01T18:00:02.000Z
+#EXTINF:2.000,live
+https://cdn.ttvnw.net/v1/segment/seg201.ts
+#EXT-X-TWITCH-PREFETCH:https://cdn.ttvnw.net/v1/segment/seg202_prefetch.ts
+#EXT-X-TWITCH-PREFETCH:https://cdn.ttvnw.net/v1/segment/seg203_prefetch.ts";
+
+        let (promoted, urls) = promote_prefetch_segments(media, "http://127.0.0.1:14280");
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0], "https://cdn.ttvnw.net/v1/segment/seg202_prefetch.ts");
+        assert_eq!(urls[1], "https://cdn.ttvnw.net/v1/segment/seg203_prefetch.ts");
+        assert!(!promoted.contains("#EXT-X-TWITCH-PREFETCH:"));
+        assert!(promoted.contains("#EXT-X-PROGRAM-DATE-TIME:2027-01-01T18:00:04.000Z"));
+        assert!(promoted.contains("#EXT-X-PROGRAM-DATE-TIME:2027-01-01T18:00:06.000Z"));
+        assert_eq!(promoted.matches("#EXTINF:2.000,live").count(), 4);
+        assert_eq!(promoted.matches("http://127.0.0.1:14280/api/hls/segment?u=").count(), 2);
     }
 }

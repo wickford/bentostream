@@ -1,4 +1,5 @@
 pub mod adblock;
+pub mod drops_points;
 pub mod emotes;
 pub mod models;
 pub mod proxy;

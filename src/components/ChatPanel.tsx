@@ -17,7 +17,13 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { tokenizeChatMessage } from "../api/emotes";
-import { TwitchChatHub, type ChatMessage, type ChatReplyTarget } from "../api/twitchChat";
+import {
+  TwitchChatHub,
+  emptyRoomState,
+  type ChatMessage,
+  type ChatReplyTarget,
+  type RoomState,
+} from "../api/twitchChat";
 import type {
   ChannelPointsInfo,
   EmoteBundle,
@@ -85,6 +91,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   onSessionUpdate,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [roomState, setRoomState] = useState<RoomState>(() => emptyRoomState());
   const [lastReadDividerId, setLastReadDividerId] = useState<string | null>(null);
   const [connState, setConnState] = useState<"connecting" | "connected" | "disconnected">(
     "disconnected"
@@ -300,6 +307,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       hubRef.current?.disconnect();
       hubRef.current = null;
       backfilledChannelsRef.current.clear();
+      setRoomState(emptyRoomState());
       setConnState("disconnected");
       return;
     }
@@ -317,6 +325,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         if (cancelled) return;
         setMessages(nextMessages);
         setLastReadDividerId(dividerId);
+      },
+      onRoomStateChange: (_ch, nextRoom) => {
+        if (cancelled) return;
+        setRoomState(nextRoom);
       },
       onAuthFailed: async () => {
         if (cancelled) return;
@@ -626,6 +638,52 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   : "READ-ONLY"}
             </span>
           </div>
+
+          {(roomState.subsOnly ||
+            roomState.slowSeconds > 0 ||
+            roomState.emoteOnly ||
+            roomState.followersOnlyMinutes !== null ||
+            roomState.r9k) && (
+            <div className="chat-roomstate-bar" role="status" aria-label="Chat room modes">
+              {roomState.subsOnly && (
+                <span className="room-mode-chip subs" title="Subscribers-only chat is enabled">
+                  SUB-ONLY
+                </span>
+              )}
+              {roomState.slowSeconds > 0 && (
+                <span
+                  className="room-mode-chip slow"
+                  title={`Slow mode: 1 message every ${roomState.slowSeconds} seconds`}
+                >
+                  SLOW {roomState.slowSeconds}s
+                </span>
+              )}
+              {roomState.emoteOnly && (
+                <span className="room-mode-chip emote" title="Emote-only chat is enabled">
+                  EMOTE-ONLY
+                </span>
+              )}
+              {roomState.followersOnlyMinutes !== null && (
+                <span
+                  className="room-mode-chip followers"
+                  title={
+                    roomState.followersOnlyMinutes > 0
+                      ? `Followers-only (${roomState.followersOnlyMinutes}m follow time required)`
+                      : "Followers-only chat is enabled"
+                  }
+                >
+                  {roomState.followersOnlyMinutes > 0
+                    ? `FOLLOWERS ${roomState.followersOnlyMinutes}m`
+                    : "FOLLOWERS"}
+                </span>
+              )}
+              {roomState.r9k && (
+                <span className="room-mode-chip r9k" title="Unique-chat (R9K) mode is enabled">
+                  UNIQUE
+                </span>
+              )}
+            </div>
+          )}
 
           <div ref={listRef} className="chat-messages" onScroll={handleScroll}>
             {messages.map((msg) => {

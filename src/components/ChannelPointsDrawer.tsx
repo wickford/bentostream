@@ -5,12 +5,15 @@ import {
   ExternalLink,
   Flame,
   Gift,
+  Play,
   RefreshCw,
   Search,
   Sparkles,
+  Trophy,
   X,
 } from "lucide-react";
 import {
+  api,
   closeTwitchRewardsPanel,
   isTauriDesktop,
   isTwitchRewardsPanelOpen,
@@ -18,7 +21,9 @@ import {
 import type {
   AppSettings,
   ChannelPointsInfo,
+  PointsLeaderboardResponse,
   PublicAuthSession,
+  PublicWebAuthSession,
   WatchTrackerSnapshot,
 } from "../types";
 
@@ -29,13 +34,16 @@ interface ChannelPointsDrawerProps {
   loadingPoints: boolean;
   watchSnapshot: WatchTrackerSnapshot | null;
   authSession: PublicAuthSession | null;
+  webAuth: PublicWebAuthSession | null;
   settings: AppSettings;
+  activeChannels: string[];
   onClose: () => void;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onOpenFirstPartyRewards: (channel: string) => Promise<void>;
   onAckOrbClaimed: (channel: string) => Promise<void>;
   onRefreshPoints: () => void;
   onOpenAuth: () => void;
+  onSelectChannel?: (login: string) => void;
 }
 
 const STREAK_TIERS = [
@@ -80,17 +88,25 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
   loadingPoints,
   watchSnapshot,
   authSession,
+  webAuth,
   settings,
+  activeChannels,
   onClose,
   onSaveSettings,
   onOpenFirstPartyRewards,
   onAckOrbClaimed,
   onRefreshPoints,
   onOpenAuth,
+  onSelectChannel,
 }) => {
+  const [drawerTab, setDrawerTab] = useState<"channel" | "leaderboard">("channel");
   const [rewardQuery, setRewardQuery] = useState("");
   const [panelOpen, setPanelOpen] = useState(false);
   const [savingToggle, setSavingToggle] = useState(false);
+  const [leaderboard, setLeaderboard] = useState<PointsLeaderboardResponse | null>(null);
+  const [loadingLeaderboard, setLoadingLeaderboard] = useState(false);
+  const [claimingOrbs, setClaimingOrbs] = useState(false);
+  const [claimFeedback, setClaimFeedback] = useState<string | null>(null);
 
   const normChannel = channel.toLowerCase();
   const isAuthed = Boolean(authSession && !authSession.needs_reauth);
@@ -124,8 +140,55 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
     };
   }, [channel]);
 
+  const refreshLeaderboard = async () => {
+    if (!webAuth?.connected) return;
+    setLoadingLeaderboard(true);
+    try {
+      const res = await api.getPointsLeaderboard();
+      setLeaderboard(res);
+    } catch {
+      // ignore transient errors
+    } finally {
+      setLoadingLeaderboard(false);
+    }
+  };
+
+  useEffect(() => {
+    if (drawerTab === "leaderboard" && webAuth?.connected && !leaderboard) {
+      refreshLeaderboard();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawerTab, webAuth?.connected]);
+
+  const handleClaimOrbsNow = async () => {
+    if (!webAuth?.connected) return;
+    setClaimingOrbs(true);
+    setClaimFeedback(null);
+    try {
+      const targets = Array.from(new Set([normChannel, ...activeChannels]));
+      const res = await api.autoClaimPointsOrbs(targets);
+      if (res.claimed.length > 0) {
+        const total = res.claimed.reduce((acc, ev) => acc + ev.points_earned, 0);
+        setClaimFeedback(
+          `Claimed +${total.toLocaleString()} bonus points across ${res.claimed.length} channel${
+            res.claimed.length === 1 ? "" : "s"
+          }!`
+        );
+      } else {
+        setClaimFeedback(`Checked ${res.checked} active channel(s) — no bonus orb ready right now.`);
+      }
+      if (drawerTab === "leaderboard") {
+        await refreshLeaderboard();
+      }
+    } catch (err) {
+      setClaimFeedback(err instanceof Error ? err.message : "Auto-claim check failed");
+    } finally {
+      setClaimingOrbs(false);
+    }
+  };
+
   const handleToggleSetting = async (
-    key: "watch_streak_tracking" | "auto_sync_rewards_panel"
+    key: "watch_streak_tracking" | "auto_sync_rewards_panel" | "auto_claim_channel_points"
   ) => {
     setSavingToggle(true);
     try {
@@ -176,7 +239,163 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
         </div>
 
         <div className="modal-body">
-          {/* Section 1: Watch Streak & Passive Points Tracker */}
+          <div className="drops-tabs" role="tablist" style={{ alignSelf: "flex-start" }}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={drawerTab === "channel"}
+              className={`drops-tab-btn ${drawerTab === "channel" ? "active" : ""}`}
+              onClick={() => setDrawerTab("channel")}
+            >
+              <Flame size={12} /> This Channel
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={drawerTab === "leaderboard"}
+              className={`drops-tab-btn ${drawerTab === "leaderboard" ? "active" : ""}`}
+              onClick={() => setDrawerTab("leaderboard")}
+            >
+              <Trophy size={12} /> Points Leaderboard
+            </button>
+          </div>
+
+          {claimFeedback && <div className="notice-banner success">{claimFeedback}</div>}
+
+          {drawerTab === "leaderboard" ? (
+            <div className="panel-section">
+              <div className="panel-section-title">
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <Trophy size={15} color="var(--accent-amber)" />
+                  Cross-Channel Points Leaderboard
+                </span>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  {webAuth?.connected && (
+                    <>
+                      <button
+                        className="pill-btn primary"
+                        style={{ height: 26, fontSize: 11.5 }}
+                        onClick={handleClaimOrbsNow}
+                        disabled={claimingOrbs}
+                      >
+                        <Sparkles size={11} />
+                        {claimingOrbs ? "Checking…" : "Claim +50 Orbs Now"}
+                      </button>
+                      <button
+                        className="icon-btn"
+                        onClick={refreshLeaderboard}
+                        disabled={loadingLeaderboard}
+                        title="Refresh balances across tracked channels"
+                      >
+                        <RefreshCw size={13} className={loadingLeaderboard ? "spin" : ""} />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {!webAuth?.connected ? (
+                <div className="points-auth-callout">
+                  <div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-primary)" }}>
+                      Connect Optional First-Party Web Session to read balances &amp; auto-claim orbs
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginTop: 2 }}>
+                      Reading live Channel Points balances across your tracked channels and
+                      auto-claiming +50 bonus chests uses your optional local Twitch{" "}
+                      <code>auth-token</code>.
+                    </div>
+                  </div>
+                  <button className="pill-btn primary" onClick={onOpenAuth}>
+                    Set Up Web Session
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <div className="points-telemetry-row">
+                    <div className="points-stat-tile">
+                      <span className="points-stat-label">Total Tracked Points</span>
+                      <span className="points-stat-value mono">
+                        {(leaderboard?.total_balance ?? 0).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="points-stat-tile">
+                      <span className="points-stat-label">Orbs Auto-Claimed</span>
+                      <span className="points-stat-value mono" style={{ color: "var(--accent-matcha)" }}>
+                        {leaderboard?.session_orbs_claimed ?? 0} (+
+                        {(leaderboard?.session_bonus_points ?? 0).toLocaleString()} pts)
+                      </span>
+                    </div>
+                    <div className="points-stat-tile">
+                      <span className="points-stat-label">Channels Ranked</span>
+                      <span className="points-stat-value mono">
+                        {leaderboard?.channels.length ?? 0}
+                      </span>
+                    </div>
+                  </div>
+
+                  {loadingLeaderboard && !leaderboard ? (
+                    <div className="points-empty">Fetching Channel Points balances across your folders…</div>
+                  ) : (leaderboard?.channels.length ?? 0) === 0 ? (
+                    <div className="points-empty">
+                      No Channel Points balances returned yet. Add channels to your sidebar or hit
+                      Refresh.
+                    </div>
+                  ) : (
+                    <div className="points-leaderboard-list">
+                      {leaderboard!.channels.map((item, idx) => (
+                        <div key={item.login} className="leaderboard-row">
+                          <span className={`leaderboard-rank mono ${idx < 3 ? "top" : ""}`}>
+                            #{idx + 1}
+                          </span>
+                          {item.avatar_url ? (
+                            <img className="leaderboard-avatar" src={item.avatar_url} alt="" />
+                          ) : (
+                            <span className="avatar-fallback" style={{ width: 28, height: 28 }}>
+                              {item.login[0]}
+                            </span>
+                          )}
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div className="leaderboard-name">{item.display_name}</div>
+                            <div className="leaderboard-currency">
+                              {item.points_icon_url && (
+                                <img
+                                  className="leaderboard-currency-icon"
+                                  src={item.points_icon_url}
+                                  alt=""
+                                />
+                              )}
+                              <span>{item.points_name}</span>
+                            </div>
+                          </div>
+                          {item.has_available_claim && (
+                            <span className="meta-chip matcha mono">+50 Ready</span>
+                          )}
+                          <span className="leaderboard-balance mono">
+                            {item.balance.toLocaleString()}
+                          </span>
+                          {onSelectChannel && (
+                            <button
+                              className="icon-btn"
+                              onClick={() => {
+                                onSelectChannel(item.login);
+                                onClose();
+                              }}
+                              title={`Open ${item.display_name}`}
+                            >
+                              <Play size={12} />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Section 1: Watch Streak & Passive Points Tracker */}
           <div className="panel-section">
             <div className="panel-section-title">
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
@@ -311,6 +530,19 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
                 />
                 <span>
                   Send Twitch watch-time heartbeats every 60s (up to 2 streams in Bento multi-view)
+                </span>
+              </label>
+
+              <label className="points-toggle-row">
+                <input
+                  type="checkbox"
+                  checked={settings.auto_claim_channel_points}
+                  disabled={savingToggle}
+                  onChange={() => handleToggleSetting("auto_claim_channel_points")}
+                />
+                <span>
+                  Auto-claim +50 Channel Points bonus orbs in the background while watching
+                  {webAuth?.connected ? " (active)" : " (requires First-Party Web Session)"}
                 </span>
               </label>
 
@@ -485,6 +717,8 @@ export const ChannelPointsDrawer: React.FC<ChannelPointsDrawerProps> = ({
               </>
             )}
           </div>
+            </>
+          )}
         </div>
 
         <div className="modal-footer">

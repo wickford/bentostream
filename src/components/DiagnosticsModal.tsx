@@ -1,7 +1,16 @@
 import React, { useEffect, useState } from "react";
-import { Activity, Cpu, ExternalLink, Play, ShieldAlert, X } from "lucide-react";
-import { api, isTauriDesktop, launchRouteASpike } from "../api/client";
-import type { HealthResponse, PipelineProbeResult } from "../types";
+import { Activity, Cpu, ExternalLink, Play, ShieldAlert, ShieldCheck, Trash2, X } from "lucide-react";
+import {
+  api,
+  isTauriDesktop,
+  launchRouteASpike,
+  mintClientIntegrityToken,
+} from "../api/client";
+import type {
+  HealthResponse,
+  PipelineProbeResult,
+  PublicClientIntegrityStatus,
+} from "../types";
 
 interface DiagnosticsModalProps {
   health: HealthResponse | null;
@@ -64,6 +73,17 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
   const [routeAInject, setRouteAInject] = useState(true);
   const [routeAMsg, setRouteAMsg] = useState<string | null>(null);
   const [routeAErr, setRouteAErr] = useState<string | null>(null);
+  const [integrityStatus, setIntegrityStatus] = useState<PublicClientIntegrityStatus | null>(null);
+  const [mintingIntegrity, setMintingIntegrity] = useState(false);
+  const [integrityMsg, setIntegrityMsg] = useState<string | null>(null);
+  const [integrityErr, setIntegrityErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .getClientIntegrity()
+      .then(setIntegrityStatus)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     const runCodecCheck = async () => {
@@ -118,6 +138,37 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
       setRouteAMsg(msg);
     } catch (err) {
       setRouteAErr(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMintIntegrity = async () => {
+    setMintingIntegrity(true);
+    setIntegrityMsg(null);
+    setIntegrityErr(null);
+    try {
+      const res = await mintClientIntegrityToken();
+      setIntegrityStatus(res);
+      setIntegrityMsg(
+        `Minted fresh KPSDK Client-Integrity token (valid for ~${Math.round(
+          res.remaining_seconds / 60
+        )} min).`
+      );
+    } catch (err) {
+      setIntegrityErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setMintingIntegrity(false);
+    }
+  };
+
+  const handleClearIntegrity = async () => {
+    setIntegrityMsg(null);
+    setIntegrityErr(null);
+    try {
+      const res = await api.clearClientIntegrity();
+      setIntegrityStatus(res);
+      setIntegrityMsg("Cleared cached Client-Integrity token.");
+    } catch (err) {
+      setIntegrityErr(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -259,6 +310,56 @@ export const DiagnosticsModal: React.FC<DiagnosticsModalProps> = ({
                 )}
               </div>
             )}
+          </div>
+
+          {/* Resilience: Client-Integrity (KPSDK) Hidden WebView Fallback */}
+          <div className="panel-section">
+            <div className="panel-section-title">
+              <span>
+                <ShieldCheck size={14} style={{ verticalAlign: "middle", marginRight: 6 }} />
+                Resilience · Client-Integrity (KPSDK) WebView Fallback
+              </span>
+              <span
+                className={`meta-chip mono ${
+                  integrityStatus?.valid ? "matcha" : "amber"
+                }`}
+              >
+                {integrityStatus?.valid
+                  ? `Cached · ${Math.max(1, Math.round(integrityStatus.remaining_seconds / 60))}m left`
+                  : "Standby (Auto on demand)"}
+              </span>
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+              Future-proofs playback &amp; GQL against Twitch Kasada/KPSDK bot gates. If Twitch
+              requests a <code>Client-Integrity</code> header, BentoStream automatically mints one
+              inside an invisible native WebView (<code>twitch.tv/robots.txt</code>) and caches it
+              locally with matching <code>Device-Id</code> &amp; <code>User-Agent</code>.
+            </div>
+            {integrityStatus?.has_token && (
+              <div style={{ fontSize: 11.5, color: "var(--ink-muted)", fontFamily: "var(--font-mono)" }}>
+                Device-Id: {integrityStatus.device_id_prefix ?? "—"} · Valid:{" "}
+                {integrityStatus.valid ? "YES" : "EXPIRED"}
+              </div>
+            )}
+            {integrityMsg && <div className="notice-banner success">{integrityMsg}</div>}
+            {integrityErr && <div className="notice-banner error">{integrityErr}</div>}
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button
+                id="btn-mint-client-integrity"
+                className="pill-btn primary"
+                onClick={handleMintIntegrity}
+                disabled={mintingIntegrity}
+              >
+                <ShieldCheck size={13} />
+                {mintingIntegrity ? "Minting via Hidden WebView…" : "Mint Integrity Token Now"}
+              </button>
+              {integrityStatus?.has_token && (
+                <button className="pill-btn" onClick={handleClearIntegrity}>
+                  <Trash2 size={12} />
+                  Purge Cached Token
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Spike #1: Optional Route A WebView2 Login Integrity Tester */}

@@ -20,16 +20,18 @@ use uuid::Uuid;
 
 use crate::adblock::manifest::ManifestManager;
 use crate::adblock::AdblockEngine;
+use crate::drops_points::{verify_web_auth_token, DropsPointsService};
 use crate::emotes::EmoteService;
 use crate::models::{
-    AppSettings, AuthSession, DeviceAuthPollResult, Folder, FolderStore, HealthResponse,
-    PublicAuthSession, WatchHeartbeatChannelReq,
+    AppSettings, AuthSession, ClientIntegrityRecord, DeviceAuthPollResult, Folder, FolderStore,
+    HealthResponse, PublicAuthSession, PublicClientIntegrityStatus, PublicWebAuthSession,
+    WatchHeartbeatChannelReq, WebAuthSession,
 };
 use crate::storage::{
     import_folders_json, move_channel, normalize_folder_store, normalize_login, remove_channel,
     AppStorage,
 };
-use crate::twitch_gql::TwitchGqlClient;
+use crate::twitch_gql::{is_integrity_error, TwitchGqlClient};
 use crate::twitch_oauth::{PollOutcome, TwitchOAuthClient};
 use crate::watch_tracker::WatchTracker;
 
@@ -39,11 +41,14 @@ pub struct AppState {
     pub folders: Arc<RwLock<FolderStore>>,
     pub settings: Arc<RwLock<AppSettings>>,
     pub auth: Arc<RwLock<Option<AuthSession>>>,
+    pub web_auth: Arc<RwLock<Option<WebAuthSession>>>,
+    pub client_integrity: Arc<RwLock<Option<ClientIntegrityRecord>>>,
     pub gql: TwitchGqlClient,
     pub oauth: TwitchOAuthClient,
     pub adblock: AdblockEngine,
     pub emotes: EmoteService,
     pub watch_tracker: WatchTracker,
+    pub drops_points: DropsPointsService,
     pub proxy_port: Arc<RwLock<u16>>,
 }
 
@@ -52,10 +57,13 @@ impl AppState {
         let folders = storage.load_folders()?;
         let settings = storage.load_settings()?;
         let auth = storage.load_auth()?;
+        let web_auth = storage.load_web_auth().unwrap_or(None);
+        let client_integrity = storage.load_client_integrity().unwrap_or(None);
         let gql = TwitchGqlClient::new()?;
         let oauth = TwitchOAuthClient::new(gql.http().clone());
         let emotes = EmoteService::new(gql.http().clone());
         let watch_tracker = WatchTracker::new(gql.http().clone());
+        let drops_points = DropsPointsService::new();
         let manifest_mgr = ManifestManager::load(
             storage.manifest_cache_path(),
             settings.remote_manifest_url.clone(),
@@ -67,11 +75,14 @@ impl AppState {
             folders: Arc::new(RwLock::new(folders)),
             settings: Arc::new(RwLock::new(settings)),
             auth: Arc::new(RwLock::new(auth)),
+            web_auth: Arc::new(RwLock::new(web_auth)),
+            client_integrity: Arc::new(RwLock::new(client_integrity)),
             gql,
             oauth,
             adblock,
             emotes,
             watch_tracker,
+            drops_points,
             proxy_port: Arc::new(RwLock::new(0)),
         })
     }
@@ -79,6 +90,46 @@ impl AppState {
     pub async fn proxy_base_url(&self) -> String {
         let port = *self.proxy_port.read().await;
         format!("http://127.0.0.1:{}", port)
+    }
+
+    pub async fn active_integrity(&self) -> Option<ClientIntegrityRecord> {
+        let guard = self.client_integrity.read().await;
+        guard.as_ref().filter(|r| r.is_fresh()).cloned()
+    }
+
+    pub async fn save_client_integrity(
+        &self,
+        record: ClientIntegrityRecord,
+    ) -> Result<PublicClientIntegrityStatus> {
+        self.storage.save_client_integrity(&record)?;
+        let status = PublicClientIntegrityStatus::from(&record);
+        *self.client_integrity.write().await = Some(record);
+        Ok(status)
+    }
+
+    pub async fn clear_client_integrity(&self) -> Result<()> {
+        self.storage.clear_client_integrity()?;
+        *self.client_integrity.write().await = None;
+        Ok(())
+    }
+
+    pub async fn save_verified_web_auth(&self, raw_token: &str) -> Result<PublicWebAuthSession> {
+        let manifest = self.adblock.active_manifest().await;
+        let integrity = self.active_integrity().await;
+        let session =
+            verify_web_auth_token(&self.gql, &manifest, raw_token, integrity.as_ref()).await?;
+        self.storage.save_web_auth(&session)?;
+        let public = PublicWebAuthSession::from(&session);
+        *self.web_auth.write().await = Some(session);
+        self.drops_points.clear_cache().await;
+        Ok(public)
+    }
+
+    pub async fn clear_web_auth(&self) -> Result<()> {
+        self.storage.clear_web_auth()?;
+        *self.web_auth.write().await = None;
+        self.drops_points.clear_cache().await;
+        Ok(())
     }
 
     /// Validates the stored Twitch OAuth token and transparently refreshes it if expired
@@ -203,13 +254,31 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/twitch/channel-points/{login}", get(channel_points_handler))
         .route("/api/twitch/archive/{login}", get(channel_archive_handler))
         .route("/api/twitch/recent-messages/{channel}", get(recent_messages_handler))
+        // Channel Points Leaderboard, Auto-Claim & Drops Tracker
+        .route("/api/twitch/points/leaderboard", get(points_leaderboard_handler))
+        .route("/api/twitch/points/auto-claim", post(points_auto_claim_handler))
+        .route("/api/twitch/drops", get(drops_overview_handler))
+        .route("/api/twitch/drops/claim", post(drops_claim_handler))
+        // Client-Integrity (KPSDK) Token Cache
+        .route(
+            "/api/twitch/client-integrity",
+            get(get_client_integrity_handler)
+                .post(save_client_integrity_handler)
+                .delete(clear_client_integrity_handler),
+        )
         // Watch Streak & Channel Points Watch-Time Tracking
         .route("/api/watch/heartbeat", post(watch_heartbeat_handler))
         .route("/api/watch/status", get(watch_status_handler))
         .route("/api/watch/orb-ack", post(watch_orb_ack_handler))
-        // Twitch OAuth Device Code Flow
+        // Twitch OAuth Device Code Flow & Optional First-Party Web auth-token
         .route("/api/auth/config", get(get_auth_config))
         .route("/api/auth/session", get(get_auth_session).delete(clear_auth_session))
+        .route(
+            "/api/auth/web-token",
+            get(get_web_auth_handler)
+                .post(save_web_auth_handler)
+                .delete(clear_web_auth_handler),
+        )
         .route("/api/auth/irc-credentials", get(get_irc_credentials))
         .route("/api/auth/refresh", post(refresh_auth_handler))
         .route("/api/auth/device/start", post(start_device_auth))
@@ -222,10 +291,11 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/adblock/route-a-script", get(route_a_script_handler))
         // Phase 0 Feasibility Diagnostics
         .route("/api/diagnostics/probe/{channel}", get(diagnostics_probe_handler))
-        // Local Ad-Filtering HLS Proxy (Live + VOD)
+        // Local Ad-Filtering HLS Proxy (Live + VOD + Low-Latency Prefetch Segment Streamer)
         .route("/api/hls/vod/{vod_id}/master.m3u8", get(hls_vod_master_handler))
         .route("/api/hls/{channel}/master.m3u8", get(hls_master_handler))
         .route("/api/hls/media", get(hls_media_handler))
+        .route("/api/hls/segment", get(hls_segment_handler))
         .with_state(state)
         .layer(cors);
 
@@ -686,12 +756,227 @@ async fn hls_vod_master_handler(
     Query(q): Query<HlsMasterQuery>,
 ) -> Response {
     let manifest = state.adblock.active_manifest().await;
+    let web_token = state
+        .web_auth
+        .read()
+        .await
+        .as_ref()
+        .map(|w| w.auth_token.clone());
+    let integrity = state.active_integrity().await;
     match state
         .gql
-        .fetch_vod_master_playlist(&manifest, &vod_id, q.codecs.as_deref())
+        .fetch_vod_master_playlist(
+            &manifest,
+            &vod_id,
+            q.codecs.as_deref(),
+            web_token.as_deref(),
+            integrity.as_ref(),
+        )
         .await
     {
         Ok(m3u8) => m3u8_response(m3u8, &[]),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+// --- Optional First-Party Web auth-token (Turbo, Sub-Only VODs, Auto-Claim, Drops) ---
+
+async fn get_web_auth_handler(State(state): State<AppState>) -> Json<PublicWebAuthSession> {
+    let guard = state.web_auth.read().await;
+    match guard.as_ref() {
+        Some(s) => Json(PublicWebAuthSession::from(s)),
+        None => Json(PublicWebAuthSession::disconnected()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveWebAuthReq {
+    auth_token: String,
+}
+
+async fn save_web_auth_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SaveWebAuthReq>,
+) -> Response {
+    match state.save_verified_web_auth(&req.auth_token).await {
+        Ok(pub_session) => Json(pub_session).into_response(),
+        Err(e) => json_error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn clear_web_auth_handler(State(state): State<AppState>) -> Response {
+    if let Err(e) = state.clear_web_auth().await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(PublicWebAuthSession::disconnected()).into_response()
+}
+
+// --- Client-Integrity (KPSDK) Token Cache ---
+
+async fn get_client_integrity_handler(
+    State(state): State<AppState>,
+) -> Json<PublicClientIntegrityStatus> {
+    let guard = state.client_integrity.read().await;
+    match guard.as_ref() {
+        Some(r) => Json(PublicClientIntegrityStatus::from(r)),
+        None => Json(PublicClientIntegrityStatus::empty()),
+    }
+}
+
+#[derive(Deserialize)]
+struct SaveClientIntegrityReq {
+    token: String,
+    device_id: String,
+    #[serde(default)]
+    user_agent: String,
+    expires_at_ms: i64,
+}
+
+async fn save_client_integrity_handler(
+    State(state): State<AppState>,
+    Json(req): Json<SaveClientIntegrityReq>,
+) -> Response {
+    if req.token.trim().is_empty() || req.device_id.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "token and device_id are required");
+    }
+    let rec = ClientIntegrityRecord {
+        token: req.token.trim().to_string(),
+        device_id: req.device_id.trim().to_string(),
+        user_agent: req.user_agent.trim().to_string(),
+        expires_at_ms: req.expires_at_ms,
+        obtained_at: chrono::Utc::now(),
+    };
+    match state.save_client_integrity(rec).await {
+        Ok(status) => Json(status).into_response(),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+async fn clear_client_integrity_handler(State(state): State<AppState>) -> Response {
+    if let Err(e) = state.clear_client_integrity().await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    Json(PublicClientIntegrityStatus::empty()).into_response()
+}
+
+// --- Channel Points Leaderboard, Bonus Orb Auto-Claim & Drops Tracker ---
+
+async fn points_leaderboard_handler(
+    State(state): State<AppState>,
+    Query(q): Query<ChannelsQuery>,
+) -> Response {
+    let logins: Vec<String> = match q.logins {
+        Some(raw) if !raw.trim().is_empty() => raw
+            .split(',')
+            .map(normalize_login)
+            .filter(|s| !s.is_empty())
+            .collect(),
+        _ => {
+            let store = state.folders.read().await;
+            let mut all = Vec::new();
+            for f in &store.folders {
+                all.extend(f.channels.clone());
+            }
+            all.extend(store.unfiled_channels.clone());
+            all
+        }
+    };
+
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .fetch_points_leaderboard(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &logins,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct AutoClaimPointsReq {
+    channels: Vec<String>,
+}
+
+async fn points_auto_claim_handler(
+    State(state): State<AppState>,
+    Json(req): Json<AutoClaimPointsReq>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .auto_claim_bonus_orbs(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &req.channels,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => {
+            // Reset watch tracker orb timers for any channels whose bonus orb was just claimed
+            for ev in &resp.claimed {
+                state.watch_tracker.acknowledge_orb_claimed(&ev.login).await;
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+async fn drops_overview_handler(State(state): State<AppState>) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .fetch_drops_overview(&state.gql, &manifest, web_auth.as_ref(), integrity.as_ref())
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClaimDropReq {
+    drop_instance_id: String,
+}
+
+async fn drops_claim_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ClaimDropReq>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
+
+    match state
+        .drops_points
+        .claim_drop_reward(
+            &state.gql,
+            &manifest,
+            web_auth.as_ref(),
+            &req.drop_instance_id,
+            integrity.as_ref(),
+        )
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }
@@ -1037,9 +1322,10 @@ async fn diagnostics_probe_handler(
     Path(channel): Path<String>,
 ) -> Response {
     let settings = state.settings.read().await.clone();
+    let integrity = state.active_integrity().await;
     let result = state
         .adblock
-        .run_pipeline_probe(&state.gql, &settings, &channel)
+        .run_pipeline_probe(&state.gql, &settings, &channel, integrity.as_ref())
         .await;
     Json(result).into_response()
 }
@@ -1058,6 +1344,8 @@ async fn hls_master_handler(
 
     let settings = state.settings.read().await.clone();
     let base_url = state.proxy_base_url().await;
+    let web_auth = state.web_auth.read().await.clone();
+    let integrity = state.active_integrity().await;
 
     match state
         .adblock
@@ -1067,6 +1355,8 @@ async fn hls_master_handler(
             &clean_channel,
             &base_url,
             q.codecs.as_deref(),
+            web_auth.as_ref(),
+            integrity.as_ref(),
         )
         .await
     {
@@ -1078,9 +1368,29 @@ async fn hls_master_handler(
                     outcome.restricted_bitrates.join(","),
                 ));
             }
+            if outcome.used_turbo {
+                extra.push(("x-bento-turbo", "1".to_string()));
+            }
             m3u8_response(outcome.playlist, &extra)
         }
-        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            if is_integrity_error(&msg) {
+                let _ = state.clear_client_integrity().await;
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    axum::http::header::HeaderName::from_static("x-bento-integrity-required"),
+                    HeaderValue::from_static("1"),
+                );
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    headers,
+                    Json(json!({ "error": msg, "integrity_required": true })),
+                )
+                    .into_response();
+            }
+            json_error(StatusCode::BAD_GATEWAY, msg)
+        }
     }
 }
 
@@ -1111,10 +1421,20 @@ async fn hls_media_handler(
 
     let settings = state.settings.read().await.clone();
     let quality = q.quality.unwrap_or_else(|| "source".to_string());
+    let base_url = state.proxy_base_url().await;
+    let integrity = state.active_integrity().await;
 
     match state
         .adblock
-        .fetch_clean_media_playlist(&state.gql, &settings, &q.channel, &upstream_url, &quality)
+        .fetch_clean_media_playlist(
+            &state.gql,
+            &settings,
+            &q.channel,
+            &upstream_url,
+            &quality,
+            &base_url,
+            integrity.as_ref(),
+        )
         .await
     {
         Ok(outcome) => {
@@ -1125,10 +1445,84 @@ async fn hls_media_handler(
             if let Some(secs) = outcome.ad_break_duration_secs {
                 extra.push(("x-bento-ad-break-secs", secs.to_string()));
             }
+            if outcome.prefetch_promoted > 0 {
+                extra.push((
+                    "x-bento-prefetch-promoted",
+                    outcome.prefetch_promoted.to_string(),
+                ));
+            }
             m3u8_response(outcome.playlist, &extra)
         }
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct HlsSegmentQuery {
+    u: String,
+}
+
+/// Streams a promoted `#EXT-X-TWITCH-PREFETCH` live-edge video segment directly from
+/// Twitch's CDN to `hls.js` without waiting for full segment completion.
+async fn hls_segment_handler(
+    State(state): State<AppState>,
+    Query(q): Query<HlsSegmentQuery>,
+) -> Response {
+    let Ok(bytes) = URL_SAFE_NO_PAD.decode(&q.u) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid upstream segment encoding");
+    };
+    let Ok(upstream_url) = String::from_utf8(bytes) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid upstream URL utf8");
+    };
+
+    if !is_allowed_hls_upstream(&upstream_url) {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "upstream segment host is not an allowed Twitch CDN host",
+        );
+    }
+
+    let resp = match state
+        .gql
+        .http()
+        .get(&upstream_url)
+        .header("Accept", "*/*")
+        .header("Referer", "https://player.twitch.tv")
+        .header("Origin", "https://player.twitch.tv")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    };
+
+    let status = resp.status();
+    if !status.is_success() {
+        return json_error(
+            StatusCode::BAD_GATEWAY,
+            format!("upstream prefetch segment returned HTTP {}", status),
+        );
+    }
+
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("video/mp2t")
+        .to_string();
+
+    let mut headers = HeaderMap::new();
+    if let Ok(ct) = HeaderValue::from_str(&content_type) {
+        headers.insert(header::CONTENT_TYPE, ct);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store"),
+    );
+
+    let stream = resp.bytes_stream();
+    let body = axum::body::Body::from_stream(stream);
+    (StatusCode::OK, headers, body).into_response()
 }
 
 fn is_allowed_hls_upstream(raw: &str) -> bool {
@@ -1257,6 +1651,105 @@ mod tests {
                 Request::builder()
                     .uri("/api/auth/config")
                     .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn web_auth_integrity_segment_ssrf_and_points_routes_work() {
+        let dir = tempdir().unwrap();
+        let storage = AppStorage::new(dir.path().to_path_buf()).unwrap();
+        let state = AppState::initialize(storage).unwrap();
+        let app = build_api_router(state, None);
+
+        // 1. Reject forbidden SSRF host on streaming prefetch segment endpoint
+        let bad_seg = URL_SAFE_NO_PAD.encode(b"http://169.254.169.254/latest/meta-data");
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/hls/segment?u={}", bad_seg))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 2. Web auth starts disconnected
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/web-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 3. Client-Integrity save -> read -> delete lifecycle (never leaks raw token)
+        let exp = chrono::Utc::now().timestamp_millis() + 3_600_000;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/twitch/client-integrity")
+                    .header("content-type", "application/json")
+                    .body(Body::from(format!(
+                        r#"{{"token":"v4.secret.tok","device_id":"1234567890abcdef","user_agent":"TestUA","expires_at_ms":{}}}"#,
+                        exp
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains(r#""valid":true"#));
+        assert!(!text.contains("v4.secret.tok"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/twitch/client-integrity")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 4. Points leaderboard & auto-claim respond cleanly when web auth is disconnected
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/twitch/points/leaderboard")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/twitch/points/auto-claim")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"channels":["shroud"]}"#))
                     .unwrap(),
             )
             .await

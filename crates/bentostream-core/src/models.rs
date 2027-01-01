@@ -120,6 +120,22 @@ pub struct AppSettings {
     pub audio_follows_focus: bool,
     #[serde(default = "default_true")]
     pub chat_backfill_enabled: bool,
+    #[serde(default = "default_true")]
+    pub live_notifications_enabled: bool,
+    #[serde(default = "default_true")]
+    pub live_notifications_sound: bool,
+    #[serde(default)]
+    pub live_notifications_folders: Vec<String>,
+    #[serde(default = "default_true")]
+    pub auto_switch_on_offline: bool,
+    #[serde(default = "default_true")]
+    pub auto_follow_raids: bool,
+    #[serde(default = "default_true")]
+    pub auto_claim_channel_points: bool,
+    #[serde(default = "default_true")]
+    pub auto_claim_drops: bool,
+    #[serde(default = "default_true")]
+    pub prefetch_low_latency: bool,
 }
 
 impl Default for AppSettings {
@@ -141,6 +157,14 @@ impl Default for AppSettings {
             auto_downgrade_unfocused: true,
             audio_follows_focus: false,
             chat_backfill_enabled: true,
+            live_notifications_enabled: true,
+            live_notifications_sound: true,
+            live_notifications_folders: vec![],
+            auto_switch_on_offline: true,
+            auto_follow_raids: true,
+            auto_claim_channel_points: true,
+            auto_claim_drops: true,
+            prefetch_low_latency: true,
         }
     }
 }
@@ -262,6 +286,8 @@ pub struct AdblockStats {
     pub ad_segments_stripped: u64,
     pub backup_swaps: u64,
     pub external_proxy_hits: u64,
+    #[serde(default)]
+    pub prefetch_segments_promoted: u64,
     pub active_strategy: StrategyKind,
     pub recent_events: Vec<AdblockEvent>,
 }
@@ -491,4 +517,233 @@ pub struct ChannelArchiveResponse {
 pub struct RecentMessagesResponse {
     pub channel: String,
     pub messages: Vec<String>,
+}
+
+/// Optional first-party Twitch web `auth-token` cookie session stored locally (0600 on Unix).
+/// Never serialized to the frontend; only `PublicWebAuthSession` is exposed over HTTP.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebAuthSession {
+    pub auth_token: String,
+    pub user_id: String,
+    pub login: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub has_turbo: bool,
+    #[serde(default)]
+    pub has_prime: bool,
+    pub verified_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicWebAuthSession {
+    pub connected: bool,
+    pub user_id: Option<String>,
+    pub login: Option<String>,
+    pub display_name: Option<String>,
+    pub has_turbo: bool,
+    pub has_prime: bool,
+    pub verified_at: Option<DateTime<Utc>>,
+}
+
+impl PublicWebAuthSession {
+    pub fn disconnected() -> Self {
+        Self {
+            connected: false,
+            user_id: None,
+            login: None,
+            display_name: None,
+            has_turbo: false,
+            has_prime: false,
+            verified_at: None,
+        }
+    }
+}
+
+impl From<&WebAuthSession> for PublicWebAuthSession {
+    fn from(s: &WebAuthSession) -> Self {
+        Self {
+            connected: true,
+            user_id: Some(s.user_id.clone()),
+            login: Some(s.login.clone()),
+            display_name: Some(s.display_name.clone()),
+            has_turbo: s.has_turbo,
+            has_prime: s.has_prime,
+            verified_at: Some(s.verified_at),
+        }
+    }
+}
+
+/// Cached Twitch Kasada/KPSDK `Client-Integrity` token minted by BentoStream's hidden WebView.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClientIntegrityRecord {
+    pub token: String,
+    pub device_id: String,
+    pub user_agent: String,
+    /// Unix epoch milliseconds when the token expires.
+    pub expires_at_ms: i64,
+    pub obtained_at: DateTime<Utc>,
+}
+
+impl ClientIntegrityRecord {
+    /// Returns true if the token has at least 90 seconds of remaining validity.
+    pub fn is_fresh(&self) -> bool {
+        let now_ms = Utc::now().timestamp_millis();
+        !self.token.trim().is_empty() && self.expires_at_ms > now_ms + 90_000
+    }
+
+    pub fn remaining_seconds(&self) -> i64 {
+        ((self.expires_at_ms - Utc::now().timestamp_millis()) / 1000).max(0)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicClientIntegrityStatus {
+    pub has_token: bool,
+    pub valid: bool,
+    pub expires_at_ms: Option<i64>,
+    pub remaining_seconds: i64,
+    pub device_id_prefix: Option<String>,
+    pub obtained_at: Option<DateTime<Utc>>,
+}
+
+impl PublicClientIntegrityStatus {
+    pub fn empty() -> Self {
+        Self {
+            has_token: false,
+            valid: false,
+            expires_at_ms: None,
+            remaining_seconds: 0,
+            device_id_prefix: None,
+            obtained_at: None,
+        }
+    }
+}
+
+impl From<&ClientIntegrityRecord> for PublicClientIntegrityStatus {
+    fn from(r: &ClientIntegrityRecord) -> Self {
+        let prefix = if r.device_id.len() >= 8 {
+            Some(format!("{}…", &r.device_id[..8]))
+        } else if !r.device_id.is_empty() {
+            Some(r.device_id.clone())
+        } else {
+            None
+        };
+        Self {
+            has_token: !r.token.is_empty(),
+            valid: r.is_fresh(),
+            expires_at_ms: Some(r.expires_at_ms),
+            remaining_seconds: r.remaining_seconds(),
+            device_id_prefix: prefix,
+            obtained_at: Some(r.obtained_at),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelPointsBalanceItem {
+    pub channel_id: String,
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub balance: u64,
+    pub points_name: String,
+    pub points_icon_url: Option<String>,
+    pub has_available_claim: bool,
+    pub available_claim_id: Option<String>,
+    pub available_claim_points: u64,
+    pub last_updated: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointsLeaderboardResponse {
+    pub authenticated: bool,
+    pub total_balance: u64,
+    pub session_orbs_claimed: u32,
+    pub session_bonus_points: u64,
+    pub channels: Vec<ChannelPointsBalanceItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoClaimOrbEvent {
+    pub channel_id: String,
+    pub login: String,
+    pub points_earned: u64,
+    pub new_balance: u64,
+    pub claimed_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoClaimPointsResponse {
+    pub authenticated: bool,
+    pub checked: usize,
+    pub claimed: Vec<AutoClaimOrbEvent>,
+    pub session_orbs_claimed: u32,
+    pub session_bonus_points: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropBenefitItem {
+    pub id: String,
+    pub name: String,
+    pub image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropRewardProgress {
+    pub id: String,
+    pub name: String,
+    pub required_minutes: u32,
+    pub current_minutes: u32,
+    pub is_claimed: bool,
+    pub drop_instance_id: Option<String>,
+    pub can_claim: bool,
+    pub benefits: Vec<DropBenefitItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropCampaignItem {
+    pub id: String,
+    pub name: String,
+    pub game_id: String,
+    pub game_name: String,
+    pub game_box_art_url: Option<String>,
+    pub status: String,
+    pub start_at: String,
+    pub end_at: String,
+    pub details_url: Option<String>,
+    pub account_link_url: Option<String>,
+    pub is_account_connected: bool,
+    pub allowed_channels: Vec<String>,
+    pub drops: Vec<DropRewardProgress>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropsLiveStreamItem {
+    pub channel_id: String,
+    pub login: String,
+    pub display_name: String,
+    pub avatar_url: Option<String>,
+    pub title: String,
+    pub viewers_count: u64,
+    pub game_id: Option<String>,
+    pub game_name: String,
+    pub game_box_art_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DropsOverviewResponse {
+    pub web_auth_connected: bool,
+    pub active_campaigns: Vec<DropCampaignItem>,
+    pub in_progress_campaigns: Vec<DropCampaignItem>,
+    pub live_drops_streams: Vec<DropsLiveStreamItem>,
+    pub session_drops_claimed: u32,
+    pub fetched_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaimDropResult {
+    pub drop_instance_id: String,
+    pub status: String,
+    pub claimed: bool,
+    pub message: String,
 }

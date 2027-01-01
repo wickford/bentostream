@@ -171,6 +171,41 @@ export async function isTwitchRewardsPanelOpen(): Promise<boolean> {
   }
 }
 
+export async function mintClientIntegrityToken(): Promise<
+  import("../types").PublicClientIntegrityStatus
+> {
+  if (!isTauriDesktop()) {
+    throw new Error(
+      "Client-Integrity (KPSDK) hidden WebView minting requires the BentoStream desktop app."
+    );
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<import("../types").PublicClientIntegrityStatus>("mint_client_integrity_token");
+}
+
+export async function captureTwitchWebCookie(): Promise<import("../types").PublicWebAuthSession> {
+  if (!isTauriDesktop()) {
+    throw new Error(
+      "One-click Twitch web session capture requires the BentoStream desktop app (paste your auth-token manually in browser mode)."
+    );
+  }
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<import("../types").PublicWebAuthSession>("capture_twitch_web_cookie");
+}
+
+export async function sendNativeDesktopNotification(
+  title: string,
+  body: string
+): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("send_desktop_notification", { title, body });
+  } catch {
+    return false;
+  }
+}
+
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
 
@@ -254,6 +289,33 @@ export const api = {
       `/api/twitch/recent-messages/${encodeURIComponent(channel.toLowerCase())}?limit=${limit}`
     ),
 
+  // Channel Points Leaderboard, Bonus Orb Auto-Claim & Drops Tracker
+  getPointsLeaderboard: (logins?: string[]) => {
+    const q = logins && logins.length > 0 ? `?logins=${encodeURIComponent(logins.join(","))}` : "";
+    return request<import("../types").PointsLeaderboardResponse>(
+      `/api/twitch/points/leaderboard${q}`
+    );
+  },
+  autoClaimPointsOrbs: (channels: string[]) =>
+    request<import("../types").AutoClaimPointsResponse>("/api/twitch/points/auto-claim", {
+      method: "POST",
+      body: JSON.stringify({ channels }),
+    }),
+  getDropsOverview: () => request<import("../types").DropsOverviewResponse>("/api/twitch/drops"),
+  claimDropReward: (drop_instance_id: string) =>
+    request<import("../types").ClaimDropResult>("/api/twitch/drops/claim", {
+      method: "POST",
+      body: JSON.stringify({ drop_instance_id }),
+    }),
+
+  // Client-Integrity (KPSDK) Token Cache
+  getClientIntegrity: () =>
+    request<import("../types").PublicClientIntegrityStatus>("/api/twitch/client-integrity"),
+  clearClientIntegrity: () =>
+    request<import("../types").PublicClientIntegrityStatus>("/api/twitch/client-integrity", {
+      method: "DELETE",
+    }),
+
   // Watch Streak & Channel Points Watch-Time Tracking
   sendWatchHeartbeat: (channels: WatchHeartbeatChannelReq[]) =>
     request<WatchTrackerSnapshot>("/api/watch/heartbeat", {
@@ -267,9 +329,19 @@ export const api = {
       body: JSON.stringify({ channel }),
     }),
 
-  // OAuth Device Code Flow
+  // OAuth Device Code Flow & Optional First-Party Web auth-token
   getAuthConfig: () => request<import("../types").AuthConfig>("/api/auth/config"),
   getAuthSession: () => request<PublicAuthSession | null>("/api/auth/session"),
+  getWebAuthSession: () => request<import("../types").PublicWebAuthSession>("/api/auth/web-token"),
+  saveWebAuthToken: (auth_token: string) =>
+    request<import("../types").PublicWebAuthSession>("/api/auth/web-token", {
+      method: "POST",
+      body: JSON.stringify({ auth_token }),
+    }),
+  clearWebAuthToken: () =>
+    request<import("../types").PublicWebAuthSession>("/api/auth/web-token", {
+      method: "DELETE",
+    }),
   getIrcCredentials: () => request<IrcCredentials>("/api/auth/irc-credentials"),
   refreshAuth: () =>
     request<{ refreshed: boolean; expired: boolean; session: PublicAuthSession | null }>(

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowRight,
+  BellRing,
   Columns2,
   Compass,
   Film,
@@ -9,13 +11,23 @@ import {
   Leaf,
   MessageSquare,
   PanelRightOpen,
+  Play,
+  Radio,
   ShieldCheck,
   Users,
   Volume2,
   X,
 } from "lucide-react";
-import { api, openTwitchRewardsPanel, syncTwitchRewardsPanel } from "./api/client";
+import {
+  api,
+  isTauriDesktop,
+  mintClientIntegrityToken,
+  openTwitchRewardsPanel,
+  syncTwitchRewardsPanel,
+} from "./api/client";
+import { TwitchRaidListener, type OutgoingRaidEvent } from "./api/twitchRaids";
 import { AdblockModal } from "./components/AdblockModal";
+import { AlertsSettingsModal } from "./components/AlertsSettingsModal";
 import { AuthModal } from "./components/AuthModal";
 import { BentoSelect } from "./components/BentoSelect";
 import { ChannelArchiveView } from "./components/ChannelArchiveView";
@@ -23,6 +35,7 @@ import { ChannelPointsDrawer } from "./components/ChannelPointsDrawer";
 import { ChatPanel } from "./components/ChatPanel";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { DiscoverView } from "./components/DiscoverView";
+import { DropsModal } from "./components/DropsModal";
 import { AddChannelModal, BackupModal, FolderEditModal } from "./components/FolderModals";
 import { HlsPlayer } from "./components/HlsPlayer";
 import { Sidebar } from "./components/Sidebar";
@@ -31,15 +44,40 @@ import type {
   AppSettings,
   ChannelPointsInfo,
   ChannelStatus,
+  DropsOverviewResponse,
   Folder,
   FolderStore,
   HealthResponse,
   PublicAuthSession,
+  PublicWebAuthSession,
   WatchHeartbeatChannelReq,
   WatchTrackerSnapshot,
 } from "./types";
 import { moveStreamByOffset, swapStreams } from "./utils/bentoOrder";
 import { folderColorHex, formatUptime, formatViewers, strategyLabel } from "./utils/format";
+import {
+  fireDesktopNotification,
+  pickAutoSwitchCandidate,
+  playLiveChime,
+  shouldNotifyForChannel,
+} from "./utils/notifications";
+
+interface LiveAlertItem {
+  id: string;
+  channel: ChannelStatus;
+  createdAt: number;
+}
+
+interface PendingStreamSwitch {
+  kind: "raid" | "offline";
+  fromLogin: string;
+  fromDisplayName: string;
+  targetLogin: string;
+  targetDisplayName: string;
+  targetAvatarUrl: string | null;
+  viewerCount: number;
+  secondsLeft: number;
+}
 
 const EMPTY_FOLDERS: FolderStore = {
   version: 1,
@@ -66,6 +104,14 @@ const DEFAULT_SETTINGS: AppSettings = {
   auto_downgrade_unfocused: true,
   audio_follows_focus: false,
   chat_backfill_enabled: true,
+  live_notifications_enabled: true,
+  live_notifications_sound: true,
+  live_notifications_folders: [],
+  auto_switch_on_offline: true,
+  auto_follow_raids: true,
+  auto_claim_channel_points: true,
+  auto_claim_drops: true,
+  prefetch_low_latency: true,
 };
 
 export const App: React.FC = () => {
@@ -73,7 +119,9 @@ export const App: React.FC = () => {
   const [folderStore, setFolderStore] = useState<FolderStore>(EMPTY_FOLDERS);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [authSession, setAuthSession] = useState<PublicAuthSession | null>(null);
+  const [webAuth, setWebAuth] = useState<PublicWebAuthSession | null>(null);
   const [adblockStatus, setAdblockStatus] = useState<AdblockStatusResponse | null>(null);
+  const [dropsOverview, setDropsOverview] = useState<DropsOverviewResponse | null>(null);
 
   const [channelMap, setChannelMap] = useState<Record<string, ChannelStatus>>({});
   const [topStreams, setTopStreams] = useState<ChannelStatus[]>([]);
@@ -94,6 +142,10 @@ export const App: React.FC = () => {
     latencySec: number | null;
   } | null>(null);
 
+  // Live Alerts & Auto-Switch / Raid Countdown state
+  const [liveAlerts, setLiveAlerts] = useState<LiveAlertItem[]>([]);
+  const [pendingSwitch, setPendingSwitch] = useState<PendingStreamSwitch | null>(null);
+
   // Modals & Toast
   const [editingFolder, setEditingFolder] = useState<{ open: boolean; folder: Folder | null }>({
     open: false,
@@ -107,6 +159,8 @@ export const App: React.FC = () => {
   const [adblockOpen, setAdblockOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [dropsOpen, setDropsOpen] = useState(false);
+  const [alertsModalOpen, setAlertsModalOpen] = useState(false);
   const [pointsDrawerOpen, setPointsDrawerOpen] = useState(false);
   const [watchSnapshot, setWatchSnapshot] = useState<WatchTrackerSnapshot | null>(null);
   const [channelPointsMap, setChannelPointsMap] = useState<Record<string, ChannelPointsInfo>>({});
@@ -115,12 +169,24 @@ export const App: React.FC = () => {
 
   const channelMapRef = useRef(channelMap);
   channelMapRef.current = channelMap;
+  const folderStoreRef = useRef(folderStore);
+  folderStoreRef.current = folderStore;
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const activeChannelsRef = useRef(activeChannels);
+  activeChannelsRef.current = activeChannels;
+  const focusedChannelRef = useRef(focusedChannel);
+  focusedChannelRef.current = focusedChannel;
+  const showingDiscoverRef = useRef(showingDiscover);
+  showingDiscoverRef.current = showingDiscover;
+  const seededLiveSetRef = useRef<Set<string> | null>(null);
+  const integrityMintPromiseRef = useRef<Promise<boolean> | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
     window.setTimeout(() => {
       setToast((prev) => (prev === msg ? null : prev));
-    }, 3200);
+    }, 3400);
   }, []);
 
   const trackedLogins = useMemo(() => {
@@ -132,23 +198,136 @@ export const App: React.FC = () => {
     return s;
   }, [folderStore]);
 
-  const refreshTrackedChannels = useCallback(async (logins?: string[]) => {
-    setRefreshingLive(true);
-    try {
-      const statuses = await api.getChannelsStatus(logins);
-      setChannelMap((prev) => {
-        const next = { ...prev };
-        for (const ch of statuses) {
-          next[ch.login] = ch;
-        }
-        return next;
-      });
-    } catch {
-      // Ignore transient GQL errors
-    } finally {
-      setRefreshingLive(false);
+  const claimableDropsCount = useMemo(() => {
+    if (!dropsOverview) return 0;
+    let count = 0;
+    for (const c of dropsOverview.in_progress_campaigns) {
+      for (const d of c.drops) {
+        if (d.can_claim) count += 1;
+      }
     }
+    return count;
+  }, [dropsOverview]);
+
+  const triggerOfflineAutoSwitch = useCallback((endedLogin: string) => {
+    const clean = endedLogin.trim().toLowerCase();
+    if (!clean) return;
+    if (showingDiscoverRef.current || !activeChannelsRef.current.includes(clean)) return;
+    if (!settingsRef.current.auto_switch_on_offline) return;
+
+    const candidate = pickAutoSwitchCandidate(
+      clean,
+      folderStoreRef.current,
+      channelMapRef.current,
+      activeChannelsRef.current
+    );
+    if (!candidate) return;
+
+    const endedInfo = channelMapRef.current[clean];
+    setPendingSwitch((prev) => {
+      // Never override an active raid countdown for the same channel
+      if (prev && prev.fromLogin === clean && prev.kind === "raid") {
+        return prev;
+      }
+      return {
+        kind: "offline",
+        fromLogin: clean,
+        fromDisplayName: endedInfo?.display_name ?? clean,
+        targetLogin: candidate.login,
+        targetDisplayName: candidate.display_name,
+        targetAvatarUrl: candidate.profile_image_url,
+        viewerCount: candidate.stream?.viewers_count ?? 0,
+        secondsLeft: 8,
+      };
+    });
   }, []);
+
+  const pushLiveAlert = useCallback((ch: ChannelStatus) => {
+    const id = `${ch.login}-${Date.now()}`;
+    setLiveAlerts((prev) => {
+      const deduped = prev.filter((a) => a.channel.login !== ch.login);
+      return [{ id, channel: ch, createdAt: Date.now() }, ...deduped].slice(0, 3);
+    });
+    window.setTimeout(() => {
+      setLiveAlerts((prev) => prev.filter((a) => a.id !== id));
+    }, 14_000);
+  }, []);
+
+  const refreshTrackedChannels = useCallback(
+    async (logins?: string[]) => {
+      setRefreshingLive(true);
+      try {
+        const statuses = await api.getChannelsStatus(logins);
+        setChannelMap((prev) => {
+          const next = { ...prev };
+          for (const ch of statuses) {
+            next[ch.login] = ch;
+          }
+          return next;
+        });
+
+        // Only run live-now notification & offline transition diffs on full tracked polls
+        if (!logins) {
+          const currentLive = new Set(
+            statuses.filter((c) => c.is_live).map((c) => c.login.toLowerCase())
+          );
+          const prevLive = seededLiveSetRef.current;
+
+          if (prevLive === null) {
+            // Seed initial live snapshot without firing startup notifications
+            seededLiveSetRef.current = currentLive;
+          } else {
+            const curSettings = settingsRef.current;
+            const curFolders = folderStoreRef.current;
+            let chimedThisPoll = false;
+
+            for (const ch of statuses) {
+              const key = ch.login.toLowerCase();
+              const wasLive = prevLive.has(key);
+
+              // Offline -> Live transition
+              if (ch.is_live && !wasLive) {
+                if (
+                  curSettings.live_notifications_enabled &&
+                  shouldNotifyForChannel(curFolders, curSettings.live_notifications_folders, key)
+                ) {
+                  pushLiveAlert(ch);
+                  if (curSettings.live_notifications_sound && !chimedThisPoll) {
+                    playLiveChime();
+                    chimedThisPoll = true;
+                  }
+                  const gameText = ch.stream?.game_name ? ` playing ${ch.stream.game_name}` : "";
+                  fireDesktopNotification({
+                    title: `${ch.display_name} is now LIVE`,
+                    body: `${ch.stream?.title || `Now live${gameText}`}`,
+                    icon: ch.profile_image_url,
+                    onClick: () => {
+                      setArchiveChannel(null);
+                      setActiveChannels((prev) => (prev.includes(key) ? prev : [key]));
+                      setFocusedChannel(key);
+                      setShowingDiscover(false);
+                    },
+                  }).catch(() => {});
+                }
+              }
+
+              // Live -> Offline transition on an actively watched stream
+              if (!ch.is_live && wasLive) {
+                triggerOfflineAutoSwitch(key);
+              }
+            }
+
+            seededLiveSetRef.current = currentLive;
+          }
+        }
+      } catch {
+        // Ignore transient GQL errors
+      } finally {
+        setRefreshingLive(false);
+      }
+    },
+    [pushLiveAlert, triggerOfflineAutoSwitch]
+  );
 
   const refreshTopStreams = useCallback(async () => {
     setLoadingTop(true);
@@ -193,18 +372,20 @@ export const App: React.FC = () => {
   useEffect(() => {
     const init = async () => {
       try {
-        const [h, f, s, a, ab, ws] = await Promise.all([
+        const [h, f, s, a, wa, ab, ws] = await Promise.all([
           api.health(),
           api.getFolders(),
           api.getSettings(),
           api.getAuthSession(),
+          api.getWebAuthSession().catch(() => null),
           api.getAdblockStatus(),
           api.getWatchStatus(),
         ]);
         setHealth(h);
         setFolderStore(f);
-        setSettings(s);
+        setSettings({ ...DEFAULT_SETTINGS, ...s });
         setAuthSession(a);
+        if (wa) setWebAuth(wa);
         setAdblockStatus(ab);
         setWatchSnapshot(ws);
       } catch (err) {
@@ -306,6 +487,208 @@ export const App: React.FC = () => {
     authSession?.user_id,
     authSession?.needs_reauth,
   ]);
+
+  // Execute a raid follow or offline auto-switch, preserving the channel's Bento slot order
+  const executePendingSwitch = useCallback(
+    (sw: PendingStreamSwitch) => {
+      const target = sw.targetLogin.toLowerCase();
+      setPendingSwitch(null);
+      setArchiveChannel(null);
+      setShowingDiscover(false);
+
+      setActiveChannels((prev) => {
+        if (prev.includes(target)) {
+          return prev.filter((c) => c !== sw.fromLogin);
+        }
+        const idx = prev.indexOf(sw.fromLogin);
+        if (idx === -1) return [target];
+        const next = [...prev];
+        next[idx] = target;
+        return next;
+      });
+      setFocusedChannel((prev) => (prev === sw.fromLogin || !prev ? target : prev));
+      refreshTrackedChannels([target]);
+      showToast(
+        sw.kind === "raid"
+          ? `Followed ${sw.fromDisplayName}'s raid → ${sw.targetDisplayName}`
+          : `Stream ended — switched to ${sw.targetDisplayName}`
+      );
+    },
+    [refreshTrackedChannels, showToast]
+  );
+
+  // 8-second cancellable countdown tick for Auto-Switch / Raid Follow banner
+  useEffect(() => {
+    if (!pendingSwitch) return;
+    if (pendingSwitch.secondsLeft <= 0) {
+      executePendingSwitch(pendingSwitch);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      setPendingSwitch((prev) =>
+        prev ? { ...prev, secondsLeft: prev.secondsLeft - 1 } : null
+      );
+    }, 1000);
+    return () => window.clearTimeout(t);
+  }, [pendingSwitch, executePendingSwitch]);
+
+  // Cancel any pending switch if the user manually closes or navigates away from its source
+  useEffect(() => {
+    if (!pendingSwitch) return;
+    if (showingDiscover || !activeChannels.includes(pendingSwitch.fromLogin)) {
+      setPendingSwitch(null);
+    }
+  }, [pendingSwitch, showingDiscover, activeChannels]);
+
+  // Anonymous Twitch PubSub `raid.<channel_id>` listener for instant outgoing raid detection
+  const raidListenerRef = useRef<TwitchRaidListener | null>(null);
+  useEffect(() => {
+    const listener = new TwitchRaidListener((ev: OutgoingRaidEvent) => {
+      if (!settingsRef.current.auto_follow_raids || showingDiscoverRef.current) return;
+      const sourceLogin = activeChannelsRef.current.find(
+        (ch) => channelMapRef.current[ch]?.id === ev.sourceChannelId
+      );
+      if (!sourceLogin) return;
+      const sourceInfo = channelMapRef.current[sourceLogin];
+      setPendingSwitch({
+        kind: "raid",
+        fromLogin: sourceLogin,
+        fromDisplayName: sourceInfo?.display_name ?? sourceLogin,
+        targetLogin: ev.targetLogin,
+        targetDisplayName: ev.targetDisplayName,
+        targetAvatarUrl: ev.targetAvatarUrl,
+        viewerCount: ev.viewerCount,
+        secondsLeft: 8,
+      });
+    });
+    raidListenerRef.current = listener;
+    return () => {
+      listener.disconnect();
+      raidListenerRef.current = null;
+    };
+  }, []);
+
+  const activeRaidChannelIdsKey = useMemo(() => {
+    if (showingDiscover || !settings.auto_follow_raids) return "";
+    return activeChannels
+      .map((ch) => channelMap[ch]?.id || "")
+      .filter(Boolean)
+      .sort()
+      .join(",");
+  }, [showingDiscover, settings.auto_follow_raids, activeChannels, channelMap]);
+
+  useEffect(() => {
+    const ids = activeRaidChannelIdsKey ? activeRaidChannelIdsKey.split(",") : [];
+    raidListenerRef.current?.setChannelIds(ids);
+  }, [activeRaidChannelIdsKey]);
+
+  // Background Auto-Claim for +50 Channel Points Bonus Orbs (uses optional First-Party Web Session)
+  useEffect(() => {
+    if (
+      !webAuth?.connected ||
+      !settings.auto_claim_channel_points ||
+      showingDiscover ||
+      activeChannels.length === 0
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const runClaim = async () => {
+      try {
+        const res = await api.autoClaimPointsOrbs(activeChannelsRef.current);
+        if (cancelled || res.claimed.length === 0) return;
+        const totalPts = res.claimed.reduce((sum, ev) => sum + ev.points_earned, 0);
+        const names = res.claimed.map((ev) => `#${ev.login}`).join(", ");
+        showToast(`Auto-claimed +${totalPts} Channel Points on ${names}`);
+        api
+          .getWatchStatus()
+          .then((snap) => {
+            if (!cancelled) setWatchSnapshot(snap);
+          })
+          .catch(() => {});
+      } catch {
+        // Ignore transient errors
+      }
+    };
+
+    const initial = window.setTimeout(runClaim, 20_000);
+    const interval = window.setInterval(runClaim, 90_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initial);
+      window.clearInterval(interval);
+    };
+  }, [webAuth?.connected, settings.auto_claim_channel_points, showingDiscover, activeChannels, showToast]);
+
+  // Background Drops Inventory refresh & Auto-Claim for completed Twitch Drops
+  useEffect(() => {
+    if (!webAuth?.connected) return;
+    let cancelled = false;
+
+    const checkDrops = async () => {
+      try {
+        const overview = await api.getDropsOverview();
+        if (cancelled) return;
+        setDropsOverview(overview);
+
+        if (settingsRef.current.auto_claim_drops) {
+          let claimedAny = false;
+          for (const camp of overview.in_progress_campaigns) {
+            for (const drop of camp.drops) {
+              if (drop.can_claim && drop.drop_instance_id) {
+                try {
+                  const res = await api.claimDropReward(drop.drop_instance_id);
+                  if (res.claimed && !cancelled) {
+                    claimedAny = true;
+                    showToast(`Auto-claimed Twitch Drop: ${drop.benefits[0]?.name || drop.name}!`);
+                  }
+                } catch {
+                  // Ignore single-drop claim error
+                }
+              }
+            }
+          }
+          if (claimedAny && !cancelled) {
+            const refreshed = await api.getDropsOverview().catch(() => null);
+            if (refreshed && !cancelled) setDropsOverview(refreshed);
+          }
+        }
+      } catch {
+        // Ignore transient Drops GQL errors
+      }
+    };
+
+    const initial = window.setTimeout(checkDrops, 18_000);
+    const interval = window.setInterval(checkDrops, 5 * 60_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initial);
+      window.clearInterval(interval);
+    };
+  }, [webAuth?.connected, showToast]);
+
+  // Automatic Client-Integrity (KPSDK) hidden WebView fallback when Twitch gates PlaybackAccessToken
+  const handleIntegrityRequired = useCallback(async (): Promise<boolean> => {
+    if (!isTauriDesktop()) return false;
+    if (integrityMintPromiseRef.current) {
+      return integrityMintPromiseRef.current;
+    }
+    const p = mintClientIntegrityToken()
+      .then((st) => {
+        if (st.valid) {
+          showToast("Minted fresh Twitch Client-Integrity token automatically");
+          return true;
+        }
+        return false;
+      })
+      .catch(() => false)
+      .finally(() => {
+        integrityMintPromiseRef.current = null;
+      });
+    integrityMintPromiseRef.current = p;
+    return p;
+  }, [showToast]);
 
   // Keyboard shortcuts: T for theater, C for chat, B for sidebar
   useEffect(() => {
@@ -666,6 +1049,7 @@ export const App: React.FC = () => {
         refreshing={refreshingLive}
         authSession={authSession}
         adblockStatus={adblockStatus}
+        claimableDropsCount={claimableDropsCount}
         onSelectChannel={(login) => handleWatchChannel(login)}
         onAddToMultiView={(login) => handleAddToMultiView(login)}
         onOpenDiscover={() => {
@@ -690,6 +1074,8 @@ export const App: React.FC = () => {
         onOpenAdblockModal={() => setAdblockOpen(true)}
         onOpenAuthModal={() => setAuthOpen(true)}
         onOpenDiagnosticsModal={() => setDiagnosticsOpen(true)}
+        onOpenDropsModal={() => setDropsOpen(true)}
+        onOpenAlertsModal={() => setAlertsModalOpen(true)}
       />
 
       <main className="main-stage">
@@ -881,6 +1267,66 @@ export const App: React.FC = () => {
             />
           ) : (
             <div className="player-workspace">
+              {pendingSwitch && (
+                <div
+                  className={`autoswitch-banner ${pendingSwitch.kind}`}
+                  role="status"
+                  aria-live="polite"
+                >
+                  <div className="autoswitch-banner-left">
+                    <Radio
+                      size={15}
+                      color={
+                        pendingSwitch.kind === "raid"
+                          ? "var(--accent-vermilion)"
+                          : "var(--accent-amber)"
+                      }
+                    />
+                    {pendingSwitch.targetAvatarUrl && (
+                      <img
+                        className="autoswitch-avatar"
+                        src={pendingSwitch.targetAvatarUrl}
+                        alt=""
+                      />
+                    )}
+                    <span className="autoswitch-text">
+                      {pendingSwitch.kind === "raid" ? (
+                        <>
+                          <strong>{pendingSwitch.fromDisplayName}</strong> is raiding{" "}
+                          <strong>{pendingSwitch.targetDisplayName}</strong>
+                          {pendingSwitch.viewerCount > 0
+                            ? ` (${formatViewers(pendingSwitch.viewerCount)} viewers)`
+                            : ""}
+                        </>
+                      ) : (
+                        <>
+                          <strong>{pendingSwitch.fromDisplayName}</strong> went offline — switching
+                          to <strong>{pendingSwitch.targetDisplayName}</strong>
+                        </>
+                      )}
+                      {" "}in <strong className="mono">{pendingSwitch.secondsLeft}s</strong>
+                    </span>
+                  </div>
+                  <div className="autoswitch-actions">
+                    <button
+                      className="pill-btn primary"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      onClick={() => executePendingSwitch(pendingSwitch)}
+                    >
+                      <ArrowRight size={12} />
+                      Switch Now
+                    </button>
+                    <button
+                      className="pill-btn"
+                      style={{ height: 26, fontSize: 11.5 }}
+                      onClick={() => setPendingSwitch(null)}
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
+
               <div
                 className={`bento-grid count-${Math.min(4, activeChannels.length)} ${
                   isSpotlightLayout ? "layout-spotlight" : ""
@@ -900,6 +1346,7 @@ export const App: React.FC = () => {
                       avatarUrl={channelMap[ch]?.profile_image_url ?? null}
                       slotIndex={slotIndex}
                       lowLatency={settings.low_latency}
+                      prefetchLowLatency={settings.prefetch_low_latency}
                       isFocused={focusedChannel === ch}
                       multiCount={activeChannels.length}
                       theaterMode={theaterMode}
@@ -919,6 +1366,8 @@ export const App: React.FC = () => {
                       onPromoteSpotlight={() => handlePromoteSpotlight(ch)}
                       onStartTileDrag={(e) => startStreamPointerDrag(e, ch)}
                       onMoveSlot={(delta) => handleMoveStreamSlot(ch, delta)}
+                      onStreamEnded={triggerOfflineAutoSwitch}
+                      onIntegrityRequired={handleIntegrityRequired}
                       onTelemetry={(t) => {
                         if (focusedChannel === ch) setPlayerTelemetry(t);
                       }}
@@ -1075,7 +1524,9 @@ export const App: React.FC = () => {
           loadingPoints={loadingPoints}
           watchSnapshot={watchSnapshot}
           authSession={authSession}
+          webAuth={webAuth}
           settings={settings}
+          activeChannels={activeChannels}
           onClose={() => setPointsDrawerOpen(false)}
           onSaveSettings={handleSaveSettings}
           onOpenFirstPartyRewards={handleOpenFirstPartyRewards}
@@ -1085,6 +1536,7 @@ export const App: React.FC = () => {
             setPointsDrawerOpen(false);
             setAuthOpen(true);
           }}
+          onSelectChannel={(login) => handleWatchChannel(login)}
         />
       )}
       {editingFolder.open && (
@@ -1127,8 +1579,10 @@ export const App: React.FC = () => {
         <AuthModal
           settings={settings}
           session={authSession}
+          webAuth={webAuth}
           onClose={() => setAuthOpen(false)}
           onSessionChange={(s) => setAuthSession(s)}
+          onWebAuthChange={(wa) => setWebAuth(wa)}
           onFoldersSynced={(store, count) => {
             setFolderStore(store);
             refreshTrackedChannels();
@@ -1142,6 +1596,50 @@ export const App: React.FC = () => {
           health={health}
           defaultChannel={focusedChannel ?? topStreams[0]?.login ?? "jynxzi"}
           onClose={() => setDiagnosticsOpen(false)}
+        />
+      )}
+
+      {dropsOpen && (
+        <DropsModal
+          settings={settings}
+          webAuth={webAuth}
+          initialOverview={dropsOverview}
+          onClose={() => setDropsOpen(false)}
+          onSaveSettings={handleSaveSettings}
+          onOverviewUpdated={(ov) => setDropsOverview(ov)}
+          onWatchChannel={handleWatchChannel}
+          onAddToMultiView={handleAddToMultiView}
+          onOpenAuthModal={() => setAuthOpen(true)}
+        />
+      )}
+
+      {alertsModalOpen && (
+        <AlertsSettingsModal
+          settings={settings}
+          folderStore={folderStore}
+          onClose={() => setAlertsModalOpen(false)}
+          onSaveSettings={handleSaveSettings}
+          onTestInAppBanner={() => {
+            const sample =
+              topStreams[0] ??
+              Object.values(channelMap).find((c) => c.is_live) ?? {
+                id: "0",
+                login: "bentostream",
+                display_name: "BentoStream Test",
+                profile_image_url: null,
+                description: null,
+                is_live: true,
+                stream: {
+                  id: "0",
+                  title: "Live-now desktop notifications are active!",
+                  viewers_count: 1337,
+                  started_at: new Date().toISOString(),
+                  game_name: "Just Chatting",
+                  preview_image_url: null,
+                },
+              };
+            pushLiveAlert(sample);
+          }}
         />
       )}
 
@@ -1168,6 +1666,74 @@ export const App: React.FC = () => {
               ⇄ {channelMap[streamDropTarget]?.display_name ?? streamDropTarget}
             </span>
           )}
+        </div>
+      )}
+
+      {/* Floating Live-Now Notification Banners */}
+      {liveAlerts.length > 0 && (
+        <div className="live-alerts-stack" aria-live="polite" aria-label="Live stream alerts">
+          {liveAlerts.map((alert) => {
+            const ch = alert.channel;
+            return (
+              <div key={alert.id} className="live-alert-card">
+                <div className="live-alert-head">
+                  {ch.profile_image_url ? (
+                    <img className="live-alert-avatar" src={ch.profile_image_url} alt="" />
+                  ) : (
+                    <span className="avatar-fallback" style={{ width: 32, height: 32 }}>
+                      {ch.login[0]}
+                    </span>
+                  )}
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="live-alert-title">
+                      <BellRing size={11} color="var(--accent-vermilion)" />
+                      <span>{ch.display_name} is LIVE</span>
+                    </div>
+                    <div className="live-alert-game">
+                      {ch.stream?.game_name ?? "Live"}
+                    </div>
+                  </div>
+                  <button
+                    className="icon-btn"
+                    style={{ width: 22, height: 22 }}
+                    onClick={() =>
+                      setLiveAlerts((prev) => prev.filter((item) => item.id !== alert.id))
+                    }
+                    title="Dismiss alert"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                {ch.stream?.title && (
+                  <div className="live-alert-stream-title">{ch.stream.title}</div>
+                )}
+                <div className="live-alert-actions">
+                  <button
+                    className="pill-btn primary flex-1"
+                    style={{ height: 25, fontSize: 11.5 }}
+                    onClick={() => {
+                      handleWatchChannel(ch.login, ch, true);
+                      setLiveAlerts((prev) => prev.filter((item) => item.id !== alert.id));
+                    }}
+                  >
+                    <Play size={11} />
+                    Watch
+                  </button>
+                  <button
+                    className="pill-btn"
+                    style={{ height: 25, fontSize: 11.5 }}
+                    onClick={() => {
+                      handleAddToMultiView(ch.login, ch);
+                      setLiveAlerts((prev) => prev.filter((item) => item.id !== alert.id));
+                    }}
+                  >
+                    <LayoutGrid size={11} />
+                    + Bento
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 

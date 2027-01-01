@@ -42,6 +42,7 @@ interface HlsPlayerProps {
   avatarUrl?: string | null;
   slotIndex: number;
   lowLatency: boolean;
+  prefetchLowLatency?: boolean;
   isFocused: boolean;
   multiCount: number;
   theaterMode: boolean;
@@ -57,6 +58,8 @@ interface HlsPlayerProps {
   onPromoteSpotlight?: () => void;
   onStartTileDrag?: (e: React.PointerEvent) => void;
   onMoveSlot?: (delta: -1 | 1) => void;
+  onStreamEnded?: (channel: string) => void;
+  onIntegrityRequired?: () => Promise<boolean>;
   onTelemetry?: (info: { resolution: string; codec: string; latencySec: number | null }) => void;
 }
 
@@ -83,6 +86,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   avatarUrl = null,
   slotIndex,
   lowLatency,
+  prefetchLowLatency = true,
   isFocused,
   multiCount,
   theaterMode,
@@ -98,9 +102,18 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   onPromoteSpotlight,
   onStartTileDrag,
   onMoveSlot,
+  onStreamEnded,
+  onIntegrityRequired,
   onTelemetry,
 }) => {
   const hlsRef = useRef<Hls | null>(null);
+  const wasPlayingRef = useRef(false);
+  const endedReportedRef = useRef(false);
+  const integrityRetriedRef = useRef(false);
+  const onStreamEndedRef = useRef(onStreamEnded);
+  onStreamEndedRef.current = onStreamEnded;
+  const onIntegrityRequiredRef = useRef(onIntegrityRequired);
+  onIntegrityRequiredRef.current = onIntegrityRequired;
 
   const [sleeping, setSleeping] = useState(false);
   const [status, setStatus] = useState<"loading" | "playing" | "error">("loading");
@@ -118,6 +131,8 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [adBanner, setAdBanner] = useState<{ action: string; secs: number | null } | null>(null);
   const [restrictedQualities, setRestrictedQualities] = useState<string[]>([]);
+  const [turboActive, setTurboActive] = useState(false);
+  const [prefetchActive, setPrefetchActive] = useState(false);
 
   const {
     containerRef,
@@ -295,7 +310,19 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
     setCaptionsEnabled(false);
     setAdBanner(null);
     setRestrictedQualities([]);
+    setTurboActive(false);
+    setPrefetchActive(false);
     setIsBuffering(false);
+    wasPlayingRef.current = false;
+    endedReportedRef.current = false;
+
+    const usePrefetchTuning = lowLatency && prefetchLowLatency;
+
+    const reportEndedOnce = () => {
+      if (endedReportedRef.current) return;
+      endedReportedRef.current = true;
+      onStreamEndedRef.current?.(channel);
+    };
 
     const startPlayback = async () => {
       destroyExisting();
@@ -306,14 +333,27 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       if (cancelled) return;
 
       if (HlsCtor.isSupported()) {
-        const hls = new HlsCtor({
-          lowLatencyMode: lowLatency,
-          liveSyncDurationCount: lowLatency ? 2 : 3,
-          liveMaxLatencyDurationCount: lowLatency ? 5 : 8,
-          maxBufferLength: 16,
-          backBufferLength: 10,
-          enableWorker: true,
-        });
+        const hls = new HlsCtor(
+          usePrefetchTuning
+            ? {
+                lowLatencyMode: true,
+                liveSyncDuration: 2.2,
+                liveMaxLatencyDuration: 5.5,
+                maxLiveSyncPlaybackRate: 1.15,
+                highBufferWatchdogPeriod: 1,
+                maxBufferLength: 10,
+                backBufferLength: 8,
+                enableWorker: true,
+              }
+            : {
+                lowLatencyMode: lowLatency,
+                liveSyncDurationCount: lowLatency ? 2 : 3,
+                liveMaxLatencyDurationCount: lowLatency ? 5 : 8,
+                maxBufferLength: 16,
+                backBufferLength: 10,
+                enableWorker: true,
+              }
+        );
         hlsRef.current = hls;
 
         hls.on(HlsCtor.Events.MANIFEST_LOADED, (_evt, data) => {
@@ -327,6 +367,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
                 .filter(Boolean)
             );
           }
+          setTurboActive(readXhrHeader(data.networkDetails, "x-bento-turbo") === "1");
         });
 
         hls.on(HlsCtor.Events.MANIFEST_PARSED, (_evt, data) => {
@@ -350,6 +391,8 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           });
           setLevels(mapped);
           setHasCaptions((hls.subtitleTracks?.length ?? 0) > 0);
+          wasPlayingRef.current = true;
+          integrityRetriedRef.current = false;
           setStatus("playing");
           video.muted = mutedRef.current;
           video.play().catch(() => {
@@ -369,6 +412,10 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           if (cancelled) return;
           const adAction = readXhrHeader(data.networkDetails, "x-bento-ad-action");
           const adSecsRaw = readXhrHeader(data.networkDetails, "x-bento-ad-break-secs");
+          const prefetchCount = Number(
+            readXhrHeader(data.networkDetails, "x-bento-prefetch-promoted") || "0"
+          );
+          setPrefetchActive(Number.isFinite(prefetchCount) && prefetchCount > 0);
           if (adAction) {
             const parsedSecs = adSecsRaw ? Number(adSecsRaw) : NaN;
             setAdBanner({
@@ -377,6 +424,10 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
             });
           } else {
             setAdBanner(null);
+          }
+          // Twitch appends #EXT-X-ENDLIST when a broadcast ends -> data.details.live becomes false
+          if (wasPlayingRef.current && data.details && data.details.live === false) {
+            reportEndedOnce();
           }
         });
 
@@ -396,6 +447,30 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           if (!data.fatal) return;
           if (data.type === HlsCtor.ErrorTypes.NETWORK_ERROR) {
             const code = data.response?.code ?? 0;
+            const integrityReq =
+              readXhrHeader(data.networkDetails, "x-bento-integrity-required") === "1";
+
+            if (
+              integrityReq &&
+              !integrityRetriedRef.current &&
+              onIntegrityRequiredRef.current
+            ) {
+              integrityRetriedRef.current = true;
+              hls.destroy();
+              onIntegrityRequiredRef.current().then((minted) => {
+                if (!cancelled && minted) {
+                  setReloadNonce((n) => n + 1);
+                } else if (!cancelled) {
+                  setStatus("error");
+                  setIsBuffering(false);
+                  setErrorMsg(
+                    "Twitch requested a Client-Integrity check. Mint a fresh token in Diagnostics."
+                  );
+                }
+              });
+              return;
+            }
+
             if (code >= 400 || data.details === HlsCtor.ErrorDetails.MANIFEST_LOAD_ERROR) {
               setStatus("error");
               setIsBuffering(false);
@@ -405,6 +480,9 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
                   : `Could not load proxied HLS stream for ${channel} (HTTP ${code || "network error"}).`
               );
               hls.destroy();
+              if (wasPlayingRef.current && (code === 404 || code === 502)) {
+                reportEndedOnce();
+              }
             } else {
               hls.startLoad();
             }
@@ -453,7 +531,16 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       window.clearInterval(latencyTimer);
       destroyExisting();
     };
-  }, [channel, lowLatency, reloadNonce, sleeping, setMuted, setIsBuffering, videoRef]);
+  }, [
+    channel,
+    lowLatency,
+    prefetchLowLatency,
+    reloadNonce,
+    sleeping,
+    setMuted,
+    setIsBuffering,
+    videoRef,
+  ]);
 
   const handleQualityChange = (idx: number) => {
     setCurrentLevel(idx);
@@ -664,6 +751,24 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
             >
               {activeRes}
               {activeCodec ? ` · ${activeCodec}` : ""}
+            </span>
+          )}
+          {!sleeping && prefetchActive && (
+            <span
+              className="meta-chip matcha mono tile-res-chip"
+              style={{ background: "rgba(18,21,25,0.84)" }}
+              title="True low-latency Twitch prefetch streaming active (~1.5-2.5s latency)"
+            >
+              LL Prefetch
+            </span>
+          )}
+          {!sleeping && turboActive && (
+            <span
+              className="meta-chip amber mono tile-res-chip"
+              style={{ background: "rgba(18,21,25,0.86)" }}
+              title="Playing via native Twitch Turbo first-party stream token"
+            >
+              Turbo
             </span>
           )}
           {!sleeping && ecoCapped && (

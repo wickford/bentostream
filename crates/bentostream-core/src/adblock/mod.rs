@@ -11,12 +11,13 @@ use tokio::sync::RwLock;
 
 use crate::adblock::hls_rewriter::{
     analyze_and_strip_media_playlist, parse_master_variants, pick_matching_variant,
-    rewrite_master_playlist,
+    promote_prefetch_segments, rewrite_master_playlist,
 };
 use crate::adblock::manifest::ManifestManager;
 use crate::models::{
     AdblockEvent, AdblockManifest, AdblockStats, AdblockStatusResponse, AppSettings,
-    ExternalProxyConfig, ManifestStatus, PipelineProbeResult, StrategyKind,
+    ClientIntegrityRecord, ExternalProxyConfig, ManifestStatus, PipelineProbeResult, StrategyKind,
+    TokenProfile, WebAuthSession,
 };
 use crate::twitch_gql::TwitchGqlClient;
 
@@ -28,6 +29,7 @@ const CLEAN_MEDIA_TTL: Duration = Duration::from_secs(45);
 pub struct MasterPlaylistOutcome {
     pub playlist: String,
     pub restricted_bitrates: Vec<String>,
+    pub used_turbo: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -35,6 +37,7 @@ pub struct MediaPlaylistOutcome {
     pub playlist: String,
     pub ad_action: Option<String>,
     pub ad_break_duration_secs: Option<u32>,
+    pub prefetch_promoted: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +135,13 @@ impl AdblockEngine {
 
     /// Fetches a master HLS playlist according to the active strategy and rewrites
     /// variant URIs so media playlists pass through the local BentoStream proxy.
+    ///
+    /// When an optional first-party Twitch website `auth-token` (`web_auth`) is configured:
+    /// - If the account has Twitch Turbo, an authenticated `site` token is tried FIRST for
+    ///   native zero-interruption ad-free playback + unlocked subscriber bitrates.
+    /// - If anonymous playback hits `chansub.restricted_bitrates` (subscriber-only 1080p)
+    ///   or forbidden status, an authenticated `site` fallback is attempted automatically.
+    /// - Third-party Device Code OAuth tokens are NEVER forwarded here.
     pub async fn fetch_proxied_master_playlist(
         &self,
         gql: &TwitchGqlClient,
@@ -139,6 +149,8 @@ impl AdblockEngine {
         channel: &str,
         proxy_base_url: &str,
         codecs_override: Option<&str>,
+        web_auth: Option<&WebAuthSession>,
+        integrity: Option<&ClientIntegrityRecord>,
     ) -> Result<MasterPlaylistOutcome> {
         let manifest = self.active_manifest().await;
         let strategy = settings.active_strategy;
@@ -147,6 +159,58 @@ impl AdblockEngine {
             let mut s = self.stats.write().await;
             s.playlists_intercepted += 1;
             s.active_strategy = strategy;
+        }
+
+        // First-party Twitch Turbo fast path (native ad-free + sub bitrates via web auth-token)
+        if let Some(wa) = web_auth.filter(|w| w.has_turbo && !w.auth_token.is_empty()) {
+            let turbo_profile = TokenProfile {
+                name: "web_turbo".to_string(),
+                platform: "web".to_string(),
+                player_type: "site".to_string(),
+                client_id: None,
+            };
+            if let Ok(tok) = gql
+                .fetch_playback_access_token(
+                    &manifest,
+                    channel,
+                    &turbo_profile,
+                    Some(&wa.auth_token),
+                    integrity,
+                )
+                .await
+            {
+                if !tok.is_forbidden {
+                    if let Ok(master_m3u8) = gql
+                        .fetch_usher_master_playlist(
+                            &manifest,
+                            channel,
+                            &tok,
+                            settings.low_latency,
+                            codecs_override,
+                        )
+                        .await
+                    {
+                        self.record_event(
+                            channel,
+                            "turbo_master",
+                            format!(
+                                "Loaded native Twitch Turbo master via @{} (hide_ads={:?})",
+                                wa.login, tok.hide_ads
+                            ),
+                        )
+                        .await;
+                        return Ok(MasterPlaylistOutcome {
+                            playlist: rewrite_master_playlist(
+                                &master_m3u8,
+                                channel,
+                                proxy_base_url,
+                            ),
+                            restricted_bitrates: tok.restricted_bitrates,
+                            used_turbo: true,
+                        });
+                    }
+                }
+            }
         }
 
         // Strategy: External TTV Proxy first (or failover)
@@ -167,6 +231,7 @@ impl AdblockEngine {
                 return Ok(MasterPlaylistOutcome {
                     playlist: rewrite_master_playlist(&raw, channel, proxy_base_url),
                     restricted_bitrates: vec![],
+                    used_turbo: false,
                 });
             }
         }
@@ -191,13 +256,43 @@ impl AdblockEngine {
 
         let mut last_err = None;
         for profile in &profiles {
-            // Never forward third-party Device Code OAuth tokens to Twitch's first-party GQL Client-ID
-            // (Twitch rejects mismatched Client-ID/token pairs with HTTP 401).
+            // Never forward third-party Device Code OAuth tokens to Twitch's first-party GQL Client-ID.
             match gql
-                .fetch_playback_access_token(&manifest, channel, profile, None)
+                .fetch_playback_access_token(&manifest, channel, profile, None, integrity)
                 .await
             {
-                Ok(tok) if !tok.is_forbidden => {
+                Ok(mut tok) if !tok.is_forbidden => {
+                    // If anonymous playback has subscriber-restricted bitrates and the user has
+                    // configured a first-party web auth-token, upgrade to an authenticated token
+                    // so sub-only 1080p/Source qualities unlock seamlessly.
+                    if !tok.restricted_bitrates.is_empty() {
+                        if let Some(wa) = web_auth.filter(|w| !w.auth_token.is_empty()) {
+                            let auth_profile = TokenProfile {
+                                name: "web_sub_unlock".to_string(),
+                                platform: "web".to_string(),
+                                player_type: "site".to_string(),
+                                client_id: None,
+                            };
+                            if let Ok(auth_tok) = gql
+                                .fetch_playback_access_token(
+                                    &manifest,
+                                    channel,
+                                    &auth_profile,
+                                    Some(&wa.auth_token),
+                                    integrity,
+                                )
+                                .await
+                            {
+                                if !auth_tok.is_forbidden
+                                    && auth_tok.restricted_bitrates.len()
+                                        < tok.restricted_bitrates.len()
+                                {
+                                    tok = auth_tok;
+                                }
+                            }
+                        }
+                    }
+
                     match gql
                         .fetch_usher_master_playlist(
                             &manifest,
@@ -214,7 +309,7 @@ impl AdblockEngine {
                                 "master_loaded",
                                 format!(
                                     "Loaded HLS master via profile '{}' ({})",
-                                    profile.name,
+                                    tok.profile_name,
                                     strategy.as_str()
                                 ),
                             )
@@ -226,6 +321,8 @@ impl AdblockEngine {
                                     proxy_base_url,
                                 ),
                                 restricted_bitrates: tok.restricted_bitrates,
+                                used_turbo: tok.hide_ads.unwrap_or(false)
+                                    && web_auth.map(|w| w.has_turbo).unwrap_or(false),
                             });
                         }
                         Err(e) => {
@@ -242,6 +339,55 @@ impl AdblockEngine {
                 }
                 Err(e) => {
                     last_err = Some(e);
+                }
+            }
+        }
+
+        // Authenticated web auth-token fallback for sub-only streams when anonymous failed
+        if let Some(wa) = web_auth.filter(|w| !w.auth_token.is_empty()) {
+            let sub_profile = TokenProfile {
+                name: "web_auth_fallback".to_string(),
+                platform: "web".to_string(),
+                player_type: "site".to_string(),
+                client_id: None,
+            };
+            if let Ok(tok) = gql
+                .fetch_playback_access_token(
+                    &manifest,
+                    channel,
+                    &sub_profile,
+                    Some(&wa.auth_token),
+                    integrity,
+                )
+                .await
+            {
+                if !tok.is_forbidden {
+                    if let Ok(master_m3u8) = gql
+                        .fetch_usher_master_playlist(
+                            &manifest,
+                            channel,
+                            &tok,
+                            settings.low_latency,
+                            codecs_override,
+                        )
+                        .await
+                    {
+                        self.record_event(
+                            channel,
+                            "web_auth_fallback",
+                            format!("Loaded master playlist via first-party @{}", wa.login),
+                        )
+                        .await;
+                        return Ok(MasterPlaylistOutcome {
+                            playlist: rewrite_master_playlist(
+                                &master_m3u8,
+                                channel,
+                                proxy_base_url,
+                            ),
+                            restricted_bitrates: tok.restricted_bitrates,
+                            used_turbo: wa.has_turbo,
+                        });
+                    }
                 }
             }
         }
@@ -263,6 +409,7 @@ impl AdblockEngine {
                 return Ok(MasterPlaylistOutcome {
                     playlist: rewrite_master_playlist(&raw, channel, proxy_base_url),
                     restricted_bitrates: vec![],
+                    used_turbo: false,
                 });
             }
         }
@@ -270,8 +417,9 @@ impl AdblockEngine {
         Err(last_err.unwrap_or_else(|| anyhow!("unable to load HLS stream for '{}'", channel)))
     }
 
-    /// Fetches a media playlist, inspects for stitched ad segments, and applies
-    /// cached backup clean-stream swapping or local segment stripping per strategy.
+    /// Fetches a media playlist, inspects for stitched ad segments, applies cached backup
+    /// clean-stream swapping or local segment stripping per strategy, and promotes clean
+    /// `#EXT-X-TWITCH-PREFETCH` live-edge hints when true low-latency prefetch is enabled.
     pub async fn fetch_clean_media_playlist(
         &self,
         gql: &TwitchGqlClient,
@@ -279,11 +427,14 @@ impl AdblockEngine {
         channel: &str,
         upstream_url: &str,
         quality: &str,
+        proxy_base_url: &str,
+        integrity: Option<&ClientIntegrityRecord>,
     ) -> Result<MediaPlaylistOutcome> {
         let manifest = self.active_manifest().await;
         let strategy = settings.active_strategy;
         let raw_media = gql.fetch_text_url(upstream_url).await?;
         let cache_key = (channel.to_lowercase(), quality.to_lowercase());
+        let enable_prefetch = settings.low_latency && settings.prefetch_low_latency;
 
         {
             let mut s = self.stats.write().await;
@@ -292,10 +443,23 @@ impl AdblockEngine {
         }
 
         if matches!(strategy, StrategyKind::Passthrough) {
+            if enable_prefetch {
+                let (promoted, urls) = promote_prefetch_segments(&raw_media, proxy_base_url);
+                if !urls.is_empty() {
+                    self.stats.write().await.prefetch_segments_promoted += urls.len() as u64;
+                }
+                return Ok(MediaPlaylistOutcome {
+                    playlist: promoted,
+                    ad_action: None,
+                    ad_break_duration_secs: None,
+                    prefetch_promoted: urls.len(),
+                });
+            }
             return Ok(MediaPlaylistOutcome {
                 playlist: raw_media,
                 ad_action: None,
                 ad_break_duration_secs: None,
+                prefetch_promoted: 0,
             });
         }
 
@@ -317,10 +481,25 @@ impl AdblockEngine {
                     },
                 );
             }
+
+            if enable_prefetch {
+                let (promoted, urls) = promote_prefetch_segments(&raw_media, proxy_base_url);
+                if !urls.is_empty() {
+                    self.stats.write().await.prefetch_segments_promoted += urls.len() as u64;
+                }
+                return Ok(MediaPlaylistOutcome {
+                    playlist: promoted,
+                    ad_action: None,
+                    ad_break_duration_secs: None,
+                    prefetch_promoted: urls.len(),
+                });
+            }
+
             return Ok(MediaPlaylistOutcome {
                 playlist: raw_media,
                 ad_action: None,
                 ad_break_duration_secs: None,
+                prefetch_promoted: 0,
             });
         }
 
@@ -336,7 +515,7 @@ impl AdblockEngine {
             StrategyKind::AutoFailover | StrategyKind::GqlClientSpoof
         ) {
             if let Some((backup_profile, clean_backup)) = self
-                .try_backup_clean_media(gql, &manifest, settings, channel, quality)
+                .try_backup_clean_media(gql, &manifest, settings, channel, quality, integrity)
                 .await
             {
                 {
@@ -357,6 +536,7 @@ impl AdblockEngine {
                     playlist: clean_backup,
                     ad_action: Some(format!("backup:{}", backup_profile)),
                     ad_break_duration_secs: analyzed.ad_break_duration_secs,
+                    prefetch_promoted: 0,
                 });
             }
         }
@@ -396,6 +576,7 @@ impl AdblockEngine {
             playlist: final_playlist,
             ad_action: Some("stripped".to_string()),
             ad_break_duration_secs: analyzed.ad_break_duration_secs,
+            prefetch_promoted: 0,
         })
     }
 
@@ -406,6 +587,7 @@ impl AdblockEngine {
         settings: &AppSettings,
         channel: &str,
         desired_quality: &str,
+        integrity: Option<&ClientIntegrityRecord>,
     ) -> Option<(String, String)> {
         let key = (channel.to_lowercase(), desired_quality.to_lowercase());
 
@@ -434,7 +616,7 @@ impl AdblockEngine {
 
         for profile in &manifest.gql.backup_profiles {
             let Ok(tok) = gql
-                .fetch_playback_access_token(manifest, channel, profile, None)
+                .fetch_playback_access_token(manifest, channel, profile, None, integrity)
                 .await
             else {
                 continue;
@@ -519,6 +701,7 @@ impl AdblockEngine {
         gql: &TwitchGqlClient,
         settings: &AppSettings,
         channel: &str,
+        integrity: Option<&ClientIntegrityRecord>,
     ) -> PipelineProbeResult {
         let manifest = self.active_manifest().await;
         let started = Instant::now();
@@ -547,7 +730,7 @@ impl AdblockEngine {
         };
 
         let tok = match gql
-            .fetch_playback_access_token(&manifest, &clean_channel, &profile, None)
+            .fetch_playback_access_token(&manifest, &clean_channel, &profile, None, integrity)
             .await
         {
             Ok(t) => t,

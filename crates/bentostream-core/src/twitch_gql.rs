@@ -8,9 +8,18 @@ use serde_json::{json, Value};
 
 use crate::models::{
     AdblockManifest, ChannelArchiveResponse, ChannelPointsAutomaticReward,
-    ChannelPointsCustomReward, ChannelPointsInfo, ChannelStatus, ClipItem, ClipQuality,
-    LiveStreamInfo, TokenProfile, VodItem,
+    ChannelPointsCustomReward, ChannelPointsInfo, ChannelStatus, ClientIntegrityRecord, ClipItem,
+    ClipQuality, DropsLiveStreamItem, LiveStreamInfo, TokenProfile, VodItem,
 };
+
+/// Returns true when a Twitch GQL error message indicates a Kasada/KPSDK Client-Integrity gate.
+pub fn is_integrity_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("failed integrity check")
+        || lower.contains("integrity check")
+        || lower.contains("integrity_error")
+        || lower.contains("client-integrity")
+}
 
 #[derive(Debug, Clone)]
 pub struct PlaybackToken {
@@ -51,6 +60,18 @@ impl TwitchGqlClient {
         oauth_token: Option<&str>,
         body: &Value,
     ) -> Result<Value> {
+        self.post_gql_with_integrity(endpoint, client_id, oauth_token, None, body)
+            .await
+    }
+
+    pub async fn post_gql_with_integrity(
+        &self,
+        endpoint: &str,
+        client_id: &str,
+        oauth_token: Option<&str>,
+        integrity: Option<&ClientIntegrityRecord>,
+        body: &Value,
+    ) -> Result<Value> {
         let mut req = self
             .http
             .post(endpoint)
@@ -64,11 +85,25 @@ impl TwitchGqlClient {
             }
         }
 
+        if let Some(rec) = integrity.filter(|r| r.is_fresh()) {
+            req = req
+                .header("Client-Integrity", &rec.token)
+                .header("Device-Id", &rec.device_id)
+                .header("X-Device-Id", &rec.device_id);
+            if !rec.user_agent.trim().is_empty() {
+                req = req.header("User-Agent", &rec.user_agent);
+            }
+        }
+
         let resp = req.send().await.context("failed to contact Twitch GQL")?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
-            return Err(anyhow!("Twitch GQL HTTP {}: {}", status, &text[..text.len().min(300)]));
+            return Err(anyhow!(
+                "Twitch GQL HTTP {}: {}",
+                status,
+                &text[..text.len().min(300)]
+            ));
         }
         serde_json::from_str(&text).context("failed to parse Twitch GQL response JSON")
     }
@@ -342,6 +377,7 @@ impl TwitchGqlClient {
         channel: &str,
         profile: &TokenProfile,
         oauth_token: Option<&str>,
+        integrity: Option<&ClientIntegrityRecord>,
     ) -> Result<PlaybackToken> {
         let client_id = profile
             .client_id
@@ -375,8 +411,22 @@ impl TwitchGqlClient {
         });
 
         let data = self
-            .post_gql(&manifest.gql.endpoint, client_id, oauth_token, &body)
+            .post_gql_with_integrity(&manifest.gql.endpoint, client_id, oauth_token, integrity, &body)
             .await?;
+
+        if let Some(errs) = data.get("errors").and_then(|v| v.as_array()) {
+            if !errs.is_empty() && data.pointer("/data/streamPlaybackAccessToken").is_none() {
+                let first_msg = errs[0]
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown GQL error");
+                return Err(anyhow!(
+                    "Twitch GQL PlaybackAccessToken error for '{}': {}",
+                    channel,
+                    first_msg
+                ));
+            }
+        }
 
         let token_node = data
             .pointer("/data/streamPlaybackAccessToken")
@@ -958,13 +1008,16 @@ impl TwitchGqlClient {
     }
 
     /// Fetches a clean, ad-free CloudFront HLS master playlist for a Twitch VOD via Usher v2.
-    /// Intentionally omits third-party OAuth tokens because Twitch's private GQL client ID
-    /// rejects third-party OAuth tokens with HTTP 401.
+    /// When an optional first-party Twitch website `auth-token` (`web_auth_token`) is supplied,
+    /// subscriber-only VODs unlock automatically; if the token is rejected on a public VOD,
+    /// falls back cleanly to an anonymous token. Third-party Device Code OAuth tokens are never used.
     pub async fn fetch_vod_master_playlist(
         &self,
         manifest: &AdblockManifest,
         vod_id: &str,
         codecs_override: Option<&str>,
+        web_auth_token: Option<&str>,
+        integrity: Option<&ClientIntegrityRecord>,
     ) -> Result<String> {
         let clean_id = vod_id.trim();
         if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
@@ -988,9 +1041,30 @@ impl TwitchGqlClient {
             "variables": { "id": clean_id }
         });
 
-        let data = self
-            .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body)
-            .await?;
+        let data = match self
+            .post_gql_with_integrity(
+                &manifest.gql.endpoint,
+                &manifest.gql.client_id,
+                web_auth_token,
+                integrity,
+                &body,
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(_) if web_auth_token.is_some() => {
+                // Retry anonymously if the stored web auth-token expired so public VODs keep playing
+                self.post_gql_with_integrity(
+                    &manifest.gql.endpoint,
+                    &manifest.gql.client_id,
+                    None,
+                    integrity,
+                    &body,
+                )
+                .await?
+            }
+            Err(e) => return Err(e),
+        };
 
         let tok = data
             .pointer("/data/videoPlaybackAccessToken")
@@ -1063,10 +1137,111 @@ impl TwitchGqlClient {
             return Err(anyhow!("Twitch VOD unavailable: {}", detail));
         }
 
+        let hint = if web_auth_token.is_none() {
+            "may be subscriber-only — add your optional Twitch Web auth-token in Account Settings to unlock sub-only VODs"
+        } else {
+            "may be subscriber-only or deleted"
+        };
         Err(anyhow!(
-            "Twitch VOD playlist unavailable (HTTP {} — may be subscriber-only or deleted)",
-            status
+            "Twitch VOD playlist unavailable (HTTP {} — {})",
+            status,
+            hint
         ))
+    }
+
+    /// Fetches top currently-live Twitch streams tagged with `DropsEnabled` anonymously.
+    pub async fn fetch_live_drops_streams(
+        &self,
+        manifest: &AdblockManifest,
+        limit: usize,
+    ) -> Result<Vec<DropsLiveStreamItem>> {
+        let clamped = limit.clamp(1, 40);
+        let body = json!({
+            "query": r#"query($first: Int!) {
+                streams(first: $first, options: { freeformTags: ["DropsEnabled"] }) {
+                    edges {
+                        node {
+                            title
+                            viewersCount
+                            broadcaster {
+                                id
+                                login
+                                displayName
+                                profileImageURL(width: 70)
+                            }
+                            game {
+                                id
+                                displayName
+                                name
+                                boxArtURL(width: 144, height: 192)
+                            }
+                        }
+                    }
+                }
+            }"#,
+            "variables": { "first": clamped }
+        });
+
+        let data = self
+            .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body)
+            .await?;
+
+        let mut items = Vec::new();
+        if let Some(edges) = data.pointer("/data/streams/edges").and_then(|v| v.as_array()) {
+            for edge in edges {
+                let Some(node) = edge.get("node") else { continue };
+                let Some(b) = node.get("broadcaster") else { continue };
+                let login = b
+                    .get("login")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if login.is_empty() {
+                    continue;
+                }
+                items.push(DropsLiveStreamItem {
+                    channel_id: b
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    login: login.clone(),
+                    display_name: b
+                        .get("displayName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&login)
+                        .to_string(),
+                    avatar_url: b
+                        .get("profileImageURL")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    title: node
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    viewers_count: node
+                        .get("viewersCount")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    game_id: node
+                        .pointer("/game/id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    game_name: node
+                        .pointer("/game/displayName")
+                        .or_else(|| node.pointer("/game/name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Just Chatting")
+                        .to_string(),
+                    game_box_art_url: node
+                        .pointer("/game/boxArtURL")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                });
+            }
+        }
+        Ok(items)
     }
 
     /// Fetches recent IRCv3 chat history from the public `recent-messages.robotty.de`
