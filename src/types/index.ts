@@ -295,3 +295,9 @@ export interface RefreshAuthResponse {
   expired: boolean;
   session: PublicAuthSession | null;
 }
+
+export interface AuthConfig {
+  has_bundled_client_id: boolean;
+  has_custom_client_id: boolean;
+  one_click_ready: boolean;
+}

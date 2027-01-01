@@ -118,13 +118,7 @@ impl AppState {
             }
         }
 
-        let client_id = self
-            .settings
-            .read()
-            .await
-            .twitch_client_id
-            .clone()
-            .unwrap_or_default();
+        let client_id = self.resolve_twitch_client_id(None).await;
 
         if current.refresh_token.is_some() && !client_id.trim().is_empty() {
             match self.oauth.refresh_session(&client_id, &current).await {
@@ -145,6 +139,28 @@ impl AppState {
         }
 
         AuthCheck::Expired(current)
+    }
+
+    /// Resolves the effective Twitch Public Client ID in priority order:
+    /// 1. Explicit per-request custom override
+    /// 2. User-saved `settings.twitch_client_id`
+    /// 3. Build-time or runtime `BENTOSTREAM_TWITCH_CLIENT_ID` bundled with BentoStream
+    pub async fn resolve_twitch_client_id(&self, explicit_override: Option<&str>) -> String {
+        if let Some(cid) = explicit_override.map(str::trim).filter(|s| !s.is_empty()) {
+            return cid.to_string();
+        }
+        if let Some(saved) = self
+            .settings
+            .read()
+            .await
+            .twitch_client_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return saved.to_string();
+        }
+        crate::twitch_oauth::bundled_client_id().unwrap_or_default()
     }
 }
 
@@ -189,6 +205,7 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/watch/status", get(watch_status_handler))
         .route("/api/watch/orb-ack", post(watch_orb_ack_handler))
         // Twitch OAuth Device Code Flow
+        .route("/api/auth/config", get(get_auth_config))
         .route("/api/auth/session", get(get_auth_session).delete(clear_auth_session))
         .route("/api/auth/irc-credentials", get(get_irc_credentials))
         .route("/api/auth/refresh", post(refresh_auth_handler))
@@ -736,6 +753,30 @@ async fn refresh_auth_handler(State(state): State<AppState>) -> Json<RefreshAuth
     }
 }
 
+#[derive(Serialize)]
+struct AuthConfigResp {
+    has_bundled_client_id: bool,
+    has_custom_client_id: bool,
+    one_click_ready: bool,
+}
+
+async fn get_auth_config(State(state): State<AppState>) -> Json<AuthConfigResp> {
+    let has_bundled = crate::twitch_oauth::bundled_client_id().is_some();
+    let has_custom = state
+        .settings
+        .read()
+        .await
+        .twitch_client_id
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    Json(AuthConfigResp {
+        has_bundled_client_id: has_bundled,
+        has_custom_client_id: has_custom,
+        one_click_ready: has_bundled || has_custom,
+    })
+}
+
 async fn clear_auth_session(State(state): State<AppState>) -> Response {
     if let Err(e) = state.storage.clear_auth() {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -747,22 +788,38 @@ async fn clear_auth_session(State(state): State<AppState>) -> Response {
 #[derive(Deserialize)]
 struct DeviceStartReq {
     client_id: Option<String>,
+    #[serde(default)]
+    use_bundled: bool,
 }
 
 async fn start_device_auth(
     State(state): State<AppState>,
     Json(req): Json<DeviceStartReq>,
 ) -> Response {
-    let client_id = {
+    if req.use_bundled {
         let mut settings = state.settings.write().await;
-        if let Some(cid) = req.client_id.filter(|c| !c.trim().is_empty()) {
-            settings.twitch_client_id = Some(cid.trim().to_string());
+        if settings.twitch_client_id.is_some() {
+            settings.twitch_client_id = None;
             let _ = state.storage.save_settings(&settings);
-            cid
-        } else {
-            settings.twitch_client_id.clone().unwrap_or_default()
         }
-    };
+    } else if let Some(cid) = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut settings = state.settings.write().await;
+        settings.twitch_client_id = Some(cid.to_string());
+        let _ = state.storage.save_settings(&settings);
+    }
+
+    let client_id = state
+        .resolve_twitch_client_id(if req.use_bundled {
+            None
+        } else {
+            req.client_id.as_deref()
+        })
+        .await;
 
     match state.oauth.start_device_flow(&client_id).await {
         Ok(started) => Json(started).into_response(),
@@ -780,21 +837,9 @@ async fn poll_device_auth(
     State(state): State<AppState>,
     Json(req): Json<DevicePollReq>,
 ) -> Response {
-    let client_id = req.client_id.unwrap_or_else(|| {
-        // Fallback to stored client_id
-        String::new()
-    });
-    let effective_id = if client_id.trim().is_empty() {
-        state
-            .settings
-            .read()
-            .await
-            .twitch_client_id
-            .clone()
-            .unwrap_or_default()
-    } else {
-        client_id
-    };
+    let effective_id = state
+        .resolve_twitch_client_id(req.client_id.as_deref())
+        .await;
 
     match state
         .oauth
@@ -837,13 +882,7 @@ async fn poll_device_auth(
 }
 
 async fn sync_follows_handler(State(state): State<AppState>) -> Response {
-    let client_id = state
-        .settings
-        .read()
-        .await
-        .twitch_client_id
-        .clone()
-        .unwrap_or_default();
+    let client_id = state.resolve_twitch_client_id(None).await;
     let session = match state.ensure_valid_auth(false).await {
         AuthCheck::Valid(s) => s,
         AuthCheck::Expired(_) => {
@@ -1108,6 +1147,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
 
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1116,6 +1156,18 @@ mod tests {
                     .body(Body::from(
                         r#"{"channels":[{"login":"caedrel","channel_id":"1","broadcast_id":"99"}]}"#,
                     ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 5. Auth config endpoint reports one-click readiness cleanly
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/auth/config")
+                    .body(Body::empty())
                     .unwrap(),
             )
             .await

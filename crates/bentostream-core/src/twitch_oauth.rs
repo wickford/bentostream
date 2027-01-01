@@ -85,6 +85,40 @@ pub enum PollOutcome {
     Error(String),
 }
 
+/// Resolves a built-in default Public Twitch Client ID (no secret — RFC 8628 Device Flow).
+/// Checks runtime `BENTOSTREAM_TWITCH_CLIENT_ID` first, then the compile-time env baked in
+/// during CI/release builds (`option_env!("BENTOSTREAM_TWITCH_CLIENT_ID")`).
+pub fn bundled_client_id() -> Option<String> {
+    if let Ok(runtime_id) = std::env::var("BENTOSTREAM_TWITCH_CLIENT_ID") {
+        let trimmed = runtime_id.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(compile_id) = option_env!("BENTOSTREAM_TWITCH_CLIENT_ID") {
+        let trimmed = compile_id.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Ensures Twitch's activation URI includes `?device-code=<code>` so opening it in the
+/// user's browser pre-fills the activation code automatically.
+pub fn prefill_activation_uri(uri: &str, user_code: &str) -> String {
+    let trimmed_uri = uri.trim();
+    let trimmed_code = user_code.trim();
+    if trimmed_uri.is_empty()
+        || trimmed_code.is_empty()
+        || trimmed_uri.contains("device-code=")
+    {
+        return trimmed_uri.to_string();
+    }
+    let sep = if trimmed_uri.contains('?') { '&' } else { '?' };
+    format!("{}{}device-code={}", trimmed_uri, sep, trimmed_code)
+}
+
 impl TwitchOAuthClient {
     pub fn new(http: Client) -> Self {
         Self { http }
@@ -95,7 +129,7 @@ impl TwitchOAuthClient {
         let trimmed = client_id.trim();
         if trimmed.is_empty() {
             return Err(anyhow!(
-                "A Twitch Application Client ID is required to start OAuth Device Code login."
+                "No Twitch Public Client ID configured. Set BENTOSTREAM_TWITCH_CLIENT_ID at build time or enter a custom Public Client ID under Advanced."
             ));
         }
 
@@ -120,10 +154,12 @@ impl TwitchOAuthClient {
         let parsed: DeviceStartResp = serde_json::from_str(&text)
             .context("failed to parse Twitch device authorization response")?;
 
+        let verification_uri = prefill_activation_uri(&parsed.verification_uri, &parsed.user_code);
+
         Ok(DeviceAuthStart {
             device_code: parsed.device_code,
             user_code: parsed.user_code,
-            verification_uri: parsed.verification_uri,
+            verification_uri,
             expires_in: parsed.expires_in,
             interval: parsed.interval.unwrap_or(5),
         })
@@ -350,5 +386,29 @@ impl TwitchOAuthClient {
         }
 
         Ok(logins)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefills_device_code_into_activation_uri_without_duplicating() {
+        assert_eq!(
+            prefill_activation_uri("https://www.twitch.tv/activate", "ABCD1234"),
+            "https://www.twitch.tv/activate?device-code=ABCD1234"
+        );
+        assert_eq!(
+            prefill_activation_uri(
+                "https://www.twitch.tv/activate?device-code=ABCD1234",
+                "ABCD1234"
+            ),
+            "https://www.twitch.tv/activate?device-code=ABCD1234"
+        );
+        assert_eq!(
+            prefill_activation_uri("https://www.twitch.tv/activate?lang=en", "ABCD1234"),
+            "https://www.twitch.tv/activate?lang=en&device-code=ABCD1234"
+        );
     }
 }

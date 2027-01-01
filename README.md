@@ -47,18 +47,14 @@ BentoStream replaces cluttered browser tabs and flaky extensions with a single, 
 - Hover a live streamer in the sidebar (or in **Discover**) and click the **grid icon** to add them to a **2–4 stream Bento Multi-View**.
 - **Shortcuts:** Press `T` for Theater Mode, `C` to toggle Chat.
 
-### 3. Connect Your Twitch Account *(Optional — for Syncing Follows & Chatting)*
-BentoStream lets you sign in through your real browser so you never hit Twitch's *"Your browser is not currently supported"* login block:
+### 3. Connect Your Twitch Account *(Optional — for Syncing Follows, Watch Streaks & Chatting)*
+BentoStream uses official **Twitch OAuth 2.0 Device Code Flow** through your real system browser so you never hit Twitch's *"Your browser is not currently supported"* login block:
 
-1. Open [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps) and click **+ Register Your Application**.
-2. Fill in:
-   - **Name:** `BentoStream` *(or any unique name)*
-   - **OAuth Redirect URLs:** `http://localhost` *(click Add)*
-   - **Category:** `Application Integration`
-   - **Client Type:** **Public** *(important — no client secret is needed)*
-3. Click **Create**, then **Manage**, and copy your **Client ID**.
-4. In BentoStream, click **Connect Twitch** (bottom-left), paste your **Client ID**, and click **Start Device Code Login**.
-5. Enter the code on `twitch.tv/activate` in your browser and authorize. Once connected, click **Sync Followed Channels** to pull all of your followed streamers into your sidebar and unlock sending chat messages.
+1. Click **Connect Twitch** (bottom-left of the sidebar), then click **Connect with Twitch**.
+2. Your browser opens directly to Twitch's activation page with the code pre-filled—click **Activate** and **Authorize**.
+3. BentoStream automatically imports your followed channels, unlocks sending chat messages, enables Watch Streak tracking, and keeps your session refreshed in the background.
+
+> **Building from source or hosting your own release?** Set `BENTOSTREAM_TWITCH_CLIENT_ID` (from a free **Public** app at [dev.twitch.tv/console/apps](https://dev.twitch.tv/console/apps) — no client secret required) as a GitHub Actions Repository Variable (`Settings → Secrets and variables → Actions → Variables`) or in your shell before running `npm run tauri build`. You can also override it anytime inside the app under **Connect Twitch → Advanced: Twitch Client ID**.
 
 ### 4. Built-In Ad Blocker Settings
 - Click **Ad Shield** in the bottom-left of the sidebar to view live ad-blocking stats, switch filtering modes (*Auto Failover*, *Local HLS Strip*, *GQL Clean Token*, *External Proxy*, or *Passthrough*), configure a custom proxy relay, or manually check for updated filter rules.

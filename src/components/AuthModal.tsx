@@ -1,7 +1,24 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Check, Copy, ExternalLink, LogOut, RefreshCw, UserCheck, X } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  ExternalLink,
+  LogOut,
+  RefreshCw,
+  ShieldCheck,
+  UserCheck,
+  X,
+} from "lucide-react";
 import { api, openExternalUrl } from "../api/client";
-import type { AppSettings, DeviceAuthStart, FolderStore, PublicAuthSession } from "../types";
+import type {
+  AppSettings,
+  AuthConfig,
+  DeviceAuthStart,
+  FolderStore,
+  PublicAuthSession,
+} from "../types";
 
 interface AuthModalProps {
   settings: AppSettings;
@@ -18,7 +35,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onSessionChange,
   onFoldersSynced,
 }) => {
-  const [clientId, setClientId] = useState(settings.twitch_client_id ?? "");
+  const [authConfig, setAuthConfig] = useState<AuthConfig | null>(null);
+  const [customClientId, setCustomClientId] = useState(settings.twitch_client_id ?? "");
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [autoSyncFollows, setAutoSyncFollows] = useState(true);
+  const [starting, setStarting] = useState(false);
   const [deviceFlow, setDeviceFlow] = useState<DeviceAuthStart | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -26,14 +47,33 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [syncing, setSyncing] = useState(false);
 
   const pollTimerRef = useRef<number | null>(null);
+  const autoSyncRef = useRef(autoSyncFollows);
+  autoSyncRef.current = autoSyncFollows;
 
   useEffect(() => {
+    let mounted = true;
+    api
+      .getAuthConfig()
+      .then((cfg) => {
+        if (!mounted) return;
+        setAuthConfig(cfg);
+        // Only reveal custom Client ID input automatically if no built-in or saved ID exists
+        if (!cfg.one_click_ready) {
+          setShowAdvanced(true);
+        }
+      })
+      .catch(() => {
+        if (mounted && !settings.twitch_client_id) {
+          setShowAdvanced(true);
+        }
+      });
     return () => {
+      mounted = false;
       if (pollTimerRef.current !== null) {
         window.clearInterval(pollTimerRef.current);
       }
     };
-  }, []);
+  }, [settings.twitch_client_id]);
 
   const stopPolling = () => {
     if (pollTimerRef.current !== null) {
@@ -42,24 +82,61 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleStartDeviceFlow = async () => {
+  const usingBundled = Boolean(
+    authConfig?.has_bundled_client_id && !customClientId.trim()
+  );
+  const canStartLogin = Boolean(usingBundled || customClientId.trim());
+
+  const handleStartDeviceFlow = async (forceBundled = false) => {
     setErrorMsg(null);
-    setStatusMsg("Requesting device code from id.twitch.tv…");
+    setStarting(true);
+    setStatusMsg("Starting Twitch sign-in…");
+    const useBundled = forceBundled || usingBundled;
+    const effectiveCustom = useBundled ? undefined : customClientId.trim() || undefined;
+
     try {
-      const started = await api.startDeviceAuth(clientId.trim());
+      const started = await api.startDeviceAuth(effectiveCustom, useBundled);
+      if (useBundled) {
+        setCustomClientId("");
+      }
       setDeviceFlow(started);
-      setStatusMsg("Enter the code below at twitch.tv/activate in your default browser.");
+      setStatusMsg(
+        "Opened Twitch in your browser with the code pre-filled — click Activate & Authorize to finish."
+      );
+      // Immediately launch the user's real browser to the pre-filled activation URL
+      openExternalUrl(started.verification_uri).catch(() => {});
 
       stopPolling();
       const intervalMs = Math.max(3, started.interval) * 1000;
       pollTimerRef.current = window.setInterval(async () => {
         try {
-          const poll = await api.pollDeviceAuth(started.device_code, clientId.trim());
+          const poll = await api.pollDeviceAuth(started.device_code, effectiveCustom);
           if (poll.status === "authorized" && poll.session) {
             stopPolling();
             setDeviceFlow(null);
-            setStatusMsg("Connected to Twitch! You can now sync follows and send chat.");
             onSessionChange(poll.session);
+
+            if (autoSyncRef.current) {
+              setSyncing(true);
+              setStatusMsg(
+                `Connected as ${poll.session.display_name}! Importing followed channels…`
+              );
+              try {
+                const res = await api.syncFollows();
+                onFoldersSynced(res.folders, res.synced);
+                setStatusMsg(
+                  `Connected as ${poll.session.display_name} and imported ${res.synced} followed channels!`
+                );
+              } catch {
+                setStatusMsg(
+                  `Connected as ${poll.session.display_name}! You can sync followed channels anytime below.`
+                );
+              } finally {
+                setSyncing(false);
+              }
+            } else {
+              setStatusMsg("Connected to Twitch! You can now sync follows and send chat.");
+            }
           } else if (poll.status === "expired" || poll.status === "error") {
             stopPolling();
             setDeviceFlow(null);
@@ -72,7 +149,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       }, intervalMs);
     } catch (err) {
       setStatusMsg(null);
-      setErrorMsg(err instanceof Error ? err.message : "Failed to start Device Code flow");
+      setErrorMsg(err instanceof Error ? err.message : "Failed to start Twitch sign-in");
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -110,7 +189,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="modal-header">
           <h2>
             <UserCheck size={18} color="var(--accent-vermilion)" />
-            Twitch Account (OAuth Device Flow)
+            Twitch Account
           </h2>
           <button className="icon-btn" onClick={onClose}>
             <X size={16} />
@@ -139,7 +218,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 <div>
                   <div style={{ fontWeight: 700, fontSize: 15 }}>{session.display_name}</div>
                   <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                    @{session.login} · Scopes: {session.scopes.join(", ")}
+                    @{session.login} · Auto-refreshing session
                   </div>
                 </div>
               </div>
@@ -150,7 +229,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   onClick={handleSyncFollows}
                   disabled={syncing}
                 >
-                  <RefreshCw size={13} />
+                  <RefreshCw size={13} className={syncing ? "spin" : ""} />
                   {syncing ? "Syncing Follows..." : "Sync Followed Channels"}
                 </button>
                 <button className="pill-btn" onClick={handleLogout}>
@@ -163,40 +242,44 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             <>
               {session?.needs_reauth && (
                 <div className="notice-banner">
-                  Your previous Twitch login for <strong>@{session.login}</strong> expired. Sign in
-                  once below — BentoStream now stores a refresh token and renews your session
-                  automatically in the background.
+                  Your previous Twitch login for <strong>@{session.login}</strong> expired. Click
+                  below to reconnect — your session will refresh automatically in the background.
                 </div>
               )}
-              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)" }}>
-                BentoStream uses <strong>OAuth 2.0 Device Code Flow (RFC 8628)</strong> so you log
-                in via your real system browser — completely avoiding Twitch&apos;s embedded browser
-                login integrity gate (&ldquo;Browser not supported&rdquo;).
+
+              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", lineHeight: 1.5 }}>
+                Sign in through your real browser via official Twitch OAuth — unlocking followed
+                channel sync, live chat messaging, and Watch Streak credit with zero embedded
+                browser blocks.
               </div>
 
               <div className="panel-section">
-                <div className="form-field">
-                  <label className="form-label" htmlFor="twitch-client-id">
-                    Twitch Public Application Client ID
-                  </label>
-                  <input
-                    id="twitch-client-id"
-                    className="text-input"
-                    placeholder="Create a Public app at dev.twitch.tv/console (no secret needed)"
-                    value={clientId}
-                    onChange={(e) => setClientId(e.target.value)}
-                  />
-                </div>
-
                 {!deviceFlow ? (
-                  <button
-                    className="pill-btn primary"
-                    style={{ height: 34 }}
-                    onClick={handleStartDeviceFlow}
-                    disabled={!clientId.trim()}
-                  >
-                    Start Device Code Login
-                  </button>
+                  <>
+                    <button
+                      id="btn-connect-twitch-oneclick"
+                      className="pill-btn primary"
+                      style={{ height: 38, fontSize: 13.5, justifyContent: "center" }}
+                      onClick={() => handleStartDeviceFlow(false)}
+                      disabled={starting || !canStartLogin}
+                    >
+                      <ExternalLink size={14} />
+                      {starting
+                        ? "Connecting to Twitch…"
+                        : session?.needs_reauth
+                          ? "Reconnect with Twitch"
+                          : "Connect with Twitch"}
+                    </button>
+
+                    <label className="points-toggle-row" style={{ marginTop: 2 }}>
+                      <input
+                        type="checkbox"
+                        checked={autoSyncFollows}
+                        onChange={(e) => setAutoSyncFollows(e.target.checked)}
+                      />
+                      <span>Automatically import followed channels after signing in</span>
+                    </label>
+                  </>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                     <div className="device-code-box">
@@ -208,17 +291,92 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     </div>
                     <button
                       className="pill-btn primary"
-                      style={{ height: 34 }}
+                      style={{ height: 34, justifyContent: "center" }}
                       onClick={() => openExternalUrl(deviceFlow.verification_uri)}
                     >
                       <ExternalLink size={13} />
-                      Open {deviceFlow.verification_uri}
+                      Re-open Twitch Activation Page
                     </button>
                     <div style={{ fontSize: 11.5, color: "var(--ink-muted)", textAlign: "center" }}>
-                      Polling Twitch automatically every {deviceFlow.interval}s…
+                      Waiting for Twitch authorization (checking every {deviceFlow.interval}s)…
                     </div>
                   </div>
                 )}
+
+                <div
+                  style={{
+                    borderTop: "1px solid var(--border-subtle)",
+                    paddingTop: 8,
+                    marginTop: 2,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="auth-advanced-toggle"
+                    onClick={() => setShowAdvanced((v) => !v)}
+                  >
+                    {showAdvanced ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                    <span>Advanced: Twitch Client ID</span>
+                    {authConfig?.has_bundled_client_id && !customClientId.trim() && (
+                      <span className="meta-chip matcha" style={{ marginLeft: "auto" }}>
+                        <ShieldCheck size={11} />
+                        Built-in ready
+                      </span>
+                    )}
+                  </button>
+
+                  {showAdvanced && (
+                    <div className="form-field" style={{ marginTop: 10 }}>
+                      {authConfig?.has_bundled_client_id ? (
+                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          This build already includes a pre-configured BentoStream Public Client ID.
+                          Leave blank to use it, or paste your own below to override.
+                        </div>
+                      ) : (
+                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          Running a custom local build without{" "}
+                          <code className="mono">BENTOSTREAM_TWITCH_CLIENT_ID</code>. Paste a Public
+                          Client ID from{" "}
+                          <a
+                            href="https://dev.twitch.tv/console/apps"
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: "var(--accent-vermilion)" }}
+                          >
+                            dev.twitch.tv/console/apps
+                          </a>{" "}
+                          (no client secret needed).
+                        </div>
+                      )}
+                      <label className="form-label" htmlFor="twitch-client-id">
+                        Custom Public Client ID {authConfig?.has_bundled_client_id ? "(optional)" : ""}
+                      </label>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <input
+                          id="twitch-client-id"
+                          className="text-input"
+                          placeholder={
+                            authConfig?.has_bundled_client_id
+                              ? "Using built-in BentoStream Client ID"
+                              : "Paste your Twitch Public Client ID"
+                          }
+                          value={customClientId}
+                          onChange={(e) => setCustomClientId(e.target.value)}
+                        />
+                        {authConfig?.has_bundled_client_id && customClientId.trim() && (
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={() => setCustomClientId("")}
+                            title="Revert to built-in Client ID"
+                          >
+                            Reset
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
             </>
           )}

@@ -250,6 +250,7 @@ export const api = {
     }),
 
   // OAuth Device Code Flow
+  getAuthConfig: () => request<import("../types").AuthConfig>("/api/auth/config"),
   getAuthSession: () => request<PublicAuthSession | null>("/api/auth/session"),
   getIrcCredentials: () => request<IrcCredentials>("/api/auth/irc-credentials"),
   refreshAuth: () =>
@@ -261,10 +262,13 @@ export const api = {
       }
     ),
   clearAuthSession: () => request<{ ok: boolean }>("/api/auth/session", { method: "DELETE" }),
-  startDeviceAuth: (client_id?: string) =>
+  startDeviceAuth: (client_id?: string, use_bundled = false) =>
     request<DeviceAuthStart>("/api/auth/device/start", {
       method: "POST",
-      body: JSON.stringify({ client_id: client_id ?? null }),
+      body: JSON.stringify({
+        client_id: use_bundled ? null : client_id ?? null,
+        use_bundled,
+      }),
     }),
   pollDeviceAuth: (device_code: string, client_id?: string) =>
     request<DeviceAuthPollResult>("/api/auth/device/poll", {
