@@ -1,14 +1,15 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { parseTwitchEmoteTag, tokenizeChatMessage } from "../src/api/emotes";
-import { parseIrcLine, parseIrcNotice } from "../src/api/twitchChat";
+import { parseIrcLine, parseIrcNotice, TwitchChatHub, type ChatMessage } from "../src/api/twitchChat";
 import type { EmoteItem } from "../src/types";
 
 describe("Twitch IRC parser", () => {
-  it("parses PRIVMSG with badges, color, display-name, and emotes tag", () => {
+  it("parses PRIVMSG with badges, color, display-name, channel, and emotes tag", () => {
     const raw =
       "@badge-info=;badges=moderator/1,subscriber/12;color=#3ECF8E;display-name=BentoMod;emotes=25:6-10;id=abc-123 :bentomod!bentomod@bentomod.tmi.twitch.tv PRIVMSG #jynxzi :hello Kappa world";
     const parsed = parseIrcLine(raw);
     expect(parsed).not.toBeNull();
+    expect(parsed?.channel).toBe("jynxzi");
     expect(parsed?.displayName).toBe("BentoMod");
     expect(parsed?.color).toBe("#3ECF8E");
     expect(parsed?.badges).toEqual(["moderator", "subscriber"]);
@@ -44,6 +45,7 @@ describe("Twitch IRC parser", () => {
       "@badges=subscriber/6;color=#E85D4A;display-name=StreakFan;id=ws-1;login=streakfan;msg-id=viewermilestone;msg-param-category=watch-streak;msg-param-copoReward=450;msg-param-value=5;system-msg=StreakFan\\swatched\\s5\\sconsecutive\\sstreams\\sand\\ssparked\\sa\\swatch\\sstreak! :tmi.twitch.tv USERNOTICE #caedrel :Let's gooo!";
     const parsed = parseIrcLine(streakRaw);
     expect(parsed).not.toBeNull();
+    expect(parsed?.channel).toBe("caedrel");
     expect(parsed?.highlight).toBe("watch-streak");
     expect(parsed?.highlightLabel).toBe("5-Stream Watch Streak");
     expect(parsed?.systemSubtitle).toContain("5 consecutive streams");
@@ -70,6 +72,92 @@ describe("Twitch IRC parser", () => {
     expect(rw?.highlight).toBe("reward");
     expect(rw?.customRewardId).toBe("reward-uuid-42");
     expect(rw?.text).toBe("Drink water!");
+  });
+});
+
+describe("TwitchChatHub multi-channel buffering", () => {
+  it("captures background Bento channel messages silently without firing focused UI renders, and tracks catch-up dividers", () => {
+    const deliveries: Array<{ channel: string; msgs: ChatMessage[]; dividerId: string | null }> =
+      [];
+    const onStateChange = vi.fn();
+
+    const hub = new TwitchChatHub({
+      maxMessagesPerChannel: 10,
+      onFocusedMessages: (channel, msgs, dividerId) => {
+        deliveries.push({ channel, msgs, dividerId });
+      },
+      onStateChange,
+    });
+
+    hub.setChannels(["lucygoose", "theburntpeanut"]);
+    hub.setFocusedChannel("lucygoose");
+    expect(deliveries).toHaveLength(1);
+    expect(deliveries[0].channel).toBe("lucygoose");
+
+    // Messages arrive on focused channel #lucygoose
+    hub.ingestRawFrame(
+      "@display-name=Alice;id=lg-1 :alice!a@a.tmi.twitch.tv PRIVMSG #lucygoose :hi lucy"
+    );
+    expect(deliveries).toHaveLength(2);
+
+    // Messages arrive on background channel #theburntpeanut — MUST NOT trigger UI flush
+    hub.ingestRawFrame(
+      "@display-name=Bob;id=bp-1 :bob!b@b.tmi.twitch.tv PRIVMSG #theburntpeanut :peanut clutch!"
+    );
+    hub.ingestRawFrame(
+      "@display-name=Cara;id=bp-2 :cara!c@c.tmi.twitch.tv PRIVMSG #theburntpeanut :insane raid"
+    );
+    expect(deliveries).toHaveLength(2);
+    expect(hub.getUnreadCount("theburntpeanut")).toBe(2);
+
+    // Switch focus to #theburntpeanut — immediately delivers captured background messages
+    hub.setFocusedChannel("theburntpeanut");
+    expect(deliveries).toHaveLength(3);
+    expect(deliveries[2].channel).toBe("theburntpeanut");
+    expect(deliveries[2].msgs.map((m) => m.id)).toContain("bp-1");
+    expect(deliveries[2].msgs.map((m) => m.id)).toContain("bp-2");
+    expect(hub.getUnreadCount("theburntpeanut")).toBe(0);
+
+    // While viewing #theburntpeanut, a new message arrives in #lucygoose
+    hub.ingestRawFrame(
+      "@display-name=Dan;id=lg-2 :dan!d@d.tmi.twitch.tv PRIVMSG #lucygoose :missed this while away"
+    );
+    expect(deliveries).toHaveLength(3);
+
+    // Switching back to #lucygoose sets the catch-up divider right after lg-1
+    hub.setFocusedChannel("lucygoose");
+    expect(deliveries).toHaveLength(4);
+    expect(deliveries[3].dividerId).toBe("lg-1");
+    expect(deliveries[3].msgs.map((m) => m.id)).toContain("lg-2");
+
+    // Closing #theburntpeanut frees its buffer and drops subsequent messages for it
+    hub.setChannels(["lucygoose"]);
+    expect(hub.getMessages("theburntpeanut")).toHaveLength(0);
+    hub.ingestRawFrame(
+      "@display-name=Eve;id=bp-3 :eve!e@e.tmi.twitch.tv PRIVMSG #theburntpeanut :ignored after close"
+    );
+    expect(hub.getMessages("theburntpeanut")).toHaveLength(0);
+
+    hub.disconnect();
+  });
+
+  it("caps per-channel buffers to bound memory under high chat volume", () => {
+    const hub = new TwitchChatHub({
+      maxMessagesPerChannel: 5,
+      onFocusedMessages: () => {},
+      onStateChange: () => {},
+    });
+    hub.setChannels(["caedrel"]);
+    for (let i = 1; i <= 60; i++) {
+      hub.ingestRawFrame(
+        `@display-name=U${i};id=m-${i} :u${i}!u@u.tmi.twitch.tv PRIVMSG #caedrel :msg ${i}`
+      );
+    }
+    const msgs = hub.getMessages("caedrel");
+    expect(msgs).toHaveLength(5);
+    expect(msgs[0].id).toBe("m-56");
+    expect(msgs[4].id).toBe("m-60");
+    hub.disconnect();
   });
 });
 

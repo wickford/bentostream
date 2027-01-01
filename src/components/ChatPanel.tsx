@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import { tokenizeChatMessage } from "../api/emotes";
-import { TwitchIrcClient, type ChatMessage } from "../api/twitchChat";
+import { TwitchChatHub, type ChatMessage } from "../api/twitchChat";
 import type {
   ChannelPointsInfo,
   EmoteBundle,
@@ -21,8 +21,10 @@ import type {
 } from "../types";
 
 interface ChatPanelProps {
+  visible: boolean;
   channel: string | null;
   channelId: string | null;
+  activeChannels: string[];
   authSession: PublicAuthSession | null;
   preferNativeChat: boolean;
   channelPoints?: ChannelPointsInfo | null;
@@ -37,10 +39,13 @@ interface ChatPanelProps {
 }
 
 const MAX_MESSAGES = 220;
+const MAX_EMOTE_CACHE = 8;
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({
+  visible,
   channel,
   channelId,
+  activeChannels,
   authSession,
   preferNativeChat,
   channelPoints,
@@ -54,6 +59,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   onSessionUpdate,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [lastReadDividerId, setLastReadDividerId] = useState<string | null>(null);
   const [connState, setConnState] = useState<"connecting" | "connected" | "disconnected">(
     "disconnected"
   );
@@ -62,10 +68,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   const [inputText, setInputText] = useState("");
   const [pausedScroll, setPausedScroll] = useState(false);
 
-  const clientRef = useRef<TwitchIrcClient | null>(null);
+  const hubRef = useRef<TwitchChatHub | null>(null);
+  const emoteCacheRef = useRef<Map<string, EmoteBundle>>(new Map());
   const listRef = useRef<HTMLDivElement | null>(null);
   const onSessionUpdateRef = useRef(onSessionUpdate);
   onSessionUpdateRef.current = onSessionUpdate;
+
+  const activeChannelsKey = useMemo(
+    () => activeChannels.map((c) => c.trim().toLowerCase()).filter(Boolean).join(","),
+    [activeChannels]
+  );
 
   const emoteMap = useMemo(() => {
     const map = new Map<string, EmoteItem>();
@@ -87,27 +99,40 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     return map;
   }, [channelPoints]);
 
-  // Load 7TV + BTTV + FFZ emotes whenever broadcaster changes
+  // Load & cache 7TV + BTTV + FFZ emotes per broadcaster so Bento switches are instant
   useEffect(() => {
-    if (!channel || !preferNativeChat) return;
+    if (!visible || !channel || !preferNativeChat) return;
+    const key = channelId || "global";
+    const cached = emoteCacheRef.current.get(key);
+    if (cached) {
+      setEmoteBundle(cached);
+      return;
+    }
+
     let active = true;
-    const id = channelId || "";
     api
-      .getChannelEmotes(id || "global")
+      .getChannelEmotes(key)
       .then((bundle) => {
-        if (active) setEmoteBundle(bundle);
+        if (!active) return;
+        const cache = emoteCacheRef.current;
+        cache.set(key, bundle);
+        if (cache.size > MAX_EMOTE_CACHE) {
+          const oldest = cache.keys().next().value;
+          if (oldest) cache.delete(oldest);
+        }
+        setEmoteBundle(bundle);
       })
       .catch(() => {});
     return () => {
       active = false;
     };
-  }, [channel, channelId, preferNativeChat]);
+  }, [visible, channel, channelId, preferNativeChat]);
 
-  // Connect Twitch WebSocket IRC with automatic expired-token refresh & anonymous fallback
+  // Maintain ONE shared WebSocket IRC hub across all currently active Bento streams
   useEffect(() => {
-    if (!channel || !preferNativeChat) {
-      clientRef.current?.disconnect();
-      clientRef.current = null;
+    if (!preferNativeChat) {
+      hubRef.current?.disconnect();
+      hubRef.current = null;
       setConnState("disconnected");
       return;
     }
@@ -115,137 +140,119 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     let cancelled = false;
     let attemptedRefresh = false;
 
-    const appendSystem = (text: string) => {
-      if (cancelled) return;
-      setMessages((prev) => {
-        const next = [
-          ...prev,
-          {
-            id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            username: "system",
-            displayName: "BentoStream",
-            color: "#6e7582",
-            badges: [],
-            text,
-            isAction: false,
-            timestamp: Date.now(),
-            isSystem: true,
-          },
-        ];
-        return next.length > MAX_MESSAGES ? next.slice(next.length - MAX_MESSAGES) : next;
-      });
-    };
-
-    const connectClient = (login: string | null, token: string | null, isExpiredFallback: boolean) => {
-      if (cancelled) return;
-      clientRef.current?.disconnect();
-
-      if (login && token) {
-        setChatAuthMode("auth");
-      } else if (isExpiredFallback) {
-        setChatAuthMode("expired");
-      } else {
-        setChatAuthMode("anon");
-      }
-
-      const client = new TwitchIrcClient({
-        channel,
-        login,
-        token,
-        onStateChange: (s) => {
-          if (!cancelled) setConnState(s);
-        },
-        onMessage: (msg) => {
-          if (cancelled) return;
-          setMessages((prev) => {
-            const next = [...prev, msg];
-            return next.length > MAX_MESSAGES ? next.slice(next.length - MAX_MESSAGES) : next;
-          });
-        },
-        onAuthFailed: async (_reason) => {
-          if (cancelled) return;
-          if (!attemptedRefresh) {
-            attemptedRefresh = true;
-            appendSystem("Twitch chat token expired — refreshing session…");
-            try {
-              const refreshed = await api.refreshAuth();
-              if (cancelled) return;
-              if (refreshed.session) {
-                onSessionUpdateRef.current?.(refreshed.session);
-              }
-              if (refreshed.refreshed) {
-                const freshCreds = await api.getIrcCredentials();
-                if (!cancelled && freshCreds.authenticated && freshCreds.login && freshCreds.token) {
-                  appendSystem("Session refreshed! Reconnected to live chat.");
-                  connectClient(freshCreds.login, freshCreds.token, false);
-                  return;
-                }
-              }
-            } catch {
-              // Fall through to anonymous read-only fallback
-            }
-          }
-          appendSystem(
-            "Twitch session expired — switched to read-only chat so you still see messages. Click Reconnect below to send messages."
-          );
-          connectClient(null, null, true);
-        },
-      });
-
-      clientRef.current = client;
-      client.connect();
-    };
-
-    setMessages([
-      {
-        id: `sys-join-${channel}-${Date.now()}`,
-        username: "system",
-        displayName: "BentoStream",
-        color: "#6e7582",
-        badges: [],
-        text: `Joining #${channel} live chat (7TV / BTTV / FFZ emotes enabled)…`,
-        isAction: false,
-        timestamp: Date.now(),
-        isSystem: true,
+    const hub = new TwitchChatHub({
+      maxMessagesPerChannel: MAX_MESSAGES,
+      flushIntervalMs: 75,
+      onStateChange: (s) => {
+        if (!cancelled) setConnState(s);
       },
-    ]);
+      onFocusedMessages: (_ch, nextMessages, dividerId) => {
+        if (cancelled) return;
+        setMessages(nextMessages);
+        setLastReadDividerId(dividerId);
+      },
+      onAuthFailed: async () => {
+        if (cancelled) return;
+        if (!attemptedRefresh) {
+          attemptedRefresh = true;
+          hub.appendSystem("Twitch chat token expired — refreshing session…");
+          try {
+            const refreshed = await api.refreshAuth();
+            if (cancelled) return;
+            if (refreshed.session) {
+              onSessionUpdateRef.current?.(refreshed.session);
+            }
+            if (refreshed.refreshed) {
+              const freshCreds = await api.getIrcCredentials();
+              if (!cancelled && freshCreds.authenticated && freshCreds.login && freshCreds.token) {
+                setChatAuthMode("auth");
+                hub.appendSystem("Session refreshed! Reconnected to live chat.");
+                hub.setCredentials(freshCreds.login, freshCreds.token);
+                return;
+              }
+            }
+          } catch {
+            // Fall through to anonymous read-only fallback
+          }
+        }
+        setChatAuthMode("expired");
+        hub.appendSystem(
+          "Twitch session expired — switched to read-only chat so you still see messages. Click Reconnect below to send messages."
+        );
+        hub.setCredentials(null, null);
+      },
+    });
 
-    const start = async () => {
+    hubRef.current = hub;
+    return () => {
+      cancelled = true;
+      hub.disconnect();
+      if (hubRef.current === hub) {
+        hubRef.current = null;
+      }
+    };
+  }, [preferNativeChat]);
+
+  // Sync Twitch OAuth credentials into the shared hub without wiping buffered messages
+  useEffect(() => {
+    if (!preferNativeChat || !hubRef.current) return;
+    let cancelled = false;
+
+    const syncCreds = async () => {
       let login: string | null = null;
       let token: string | null = null;
-      let expired = false;
+      let mode: "auth" | "anon" | "expired" = "anon";
       try {
         const creds = await api.getIrcCredentials();
         if (creds.authenticated && creds.login && creds.token) {
           login = creds.login;
           token = creds.token;
+          mode = "auth";
         } else if (creds.expired) {
-          expired = true;
-          appendSystem(
-            "Your Twitch login expired — viewing chat in read-only mode. Click Reconnect below to send messages."
-          );
+          mode = "expired";
         }
       } catch {
         // Proceed anonymously
       }
-      if (cancelled) return;
-      connectClient(login, token, expired);
+      if (cancelled || !hubRef.current) return;
+      setChatAuthMode(mode);
+      hubRef.current.setCredentials(login, token);
+      if (mode === "expired") {
+        hubRef.current.appendSystem(
+          "Your Twitch login expired — viewing chat in read-only mode. Click Reconnect below to send messages."
+        );
+      }
     };
 
-    start();
+    syncCreds();
     return () => {
       cancelled = true;
-      clientRef.current?.disconnect();
-      clientRef.current = null;
     };
-  }, [channel, preferNativeChat, authSession?.login, authSession?.obtained_at, authSession?.needs_reauth]);
+  }, [preferNativeChat, authSession?.login, authSession?.obtained_at, authSession?.needs_reauth]);
+
+  // Sync active Bento channels (JOIN new, PART + free closed) and focused channel view
+  useEffect(() => {
+    const hub = hubRef.current;
+    if (!preferNativeChat || !hub) return;
+
+    const channelsList = activeChannelsKey ? activeChannelsKey.split(",") : [];
+    hub.setChannels(channelsList);
+
+    const focusedTarget = visible && channel ? channel.toLowerCase() : null;
+    hub.setFocusedChannel(focusedTarget);
+    if (!focusedTarget) {
+      setMessages([]);
+      setLastReadDividerId(null);
+    }
+    setPausedScroll(false);
+  }, [preferNativeChat, activeChannelsKey, channel, visible]);
 
   // Auto-scroll to bottom unless user scrolled up
   useEffect(() => {
-    if (!pausedScroll && listRef.current) {
+    if (visible && !pausedScroll && listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight;
     }
-  }, [messages, pausedScroll]);
+  }, [visible, messages, pausedScroll]);
 
   const handleScroll = () => {
     const el = listRef.current;
@@ -256,26 +263,20 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   const handleSend = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!inputText.trim() || !clientRef.current) return;
-    if (clientRef.current.sendMessage(inputText)) {
+    if (!channel || !inputText.trim() || !hubRef.current) return;
+    if (hubRef.current.sendMessage(channel, inputText)) {
       setInputText("");
     } else {
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `sys-send-err-${Date.now()}`,
-          username: "system",
-          displayName: "BentoStream",
-          color: "#f0a738",
-          badges: [],
-          text: "Message not sent — chat is still connecting or your Twitch login needs to be reconnected.",
-          isAction: false,
-          timestamp: Date.now(),
-          isSystem: true,
-        },
-      ]);
+      hubRef.current.appendSystem(
+        "Message not sent — chat is still connecting or your Twitch login needs to be reconnected.",
+        channel
+      );
     }
   };
+
+  if (!visible) {
+    return null;
+  }
 
   if (!channel) {
     return (
@@ -331,6 +332,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
             #{channel}
           </span>
+          {preferNativeChat && activeChannels.length > 1 && (
+            <span
+              className="chat-synced-badge"
+              title={`1 shared IRC socket capturing all ${activeChannels.length} active Bento streams — switch freely without losing chat history`}
+            >
+              {activeChannels.length} synced
+            </span>
+          )}
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
           <button
@@ -374,11 +383,20 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
           <div ref={listRef} className="chat-messages" onScroll={handleScroll}>
             {messages.map((msg) => {
+              const showDividerAfter = Boolean(
+                lastReadDividerId && msg.id === lastReadDividerId
+              );
+
               if (msg.isSystem) {
                 return (
-                  <div key={msg.id} className="chat-msg system">
-                    {msg.text}
-                  </div>
+                  <React.Fragment key={msg.id}>
+                    <div className="chat-msg system">{msg.text}</div>
+                    {showDividerAfter && (
+                      <div className="chat-unread-divider" role="separator">
+                        <span>New while away</span>
+                      </div>
+                    )}
+                  </React.Fragment>
                 );
               }
               const segments = msg.text
@@ -392,60 +410,66 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 : msg.highlightLabel;
 
               return (
-                <div
-                  key={msg.id}
-                  className={`chat-msg ${msg.highlight ? `highlighted hl-${msg.highlight}` : ""}`}
-                >
-                  {msg.highlight && (
-                    <div className="chat-highlight-banner">
-                      {msg.highlight === "watch-streak" ? (
-                        <Flame size={11} />
-                      ) : msg.highlight === "reward" ? (
-                        <Gift size={11} />
-                      ) : (
-                        <Sparkles size={11} />
-                      )}
-                      <span>{badgeTitle || "Highlight"}</span>
-                    </div>
-                  )}
-                  {msg.systemSubtitle && (
-                    <div className="chat-highlight-subtitle">{msg.systemSubtitle}</div>
-                  )}
-                  {msg.text && (
-                    <div>
-                      {msg.badges.slice(0, 3).map((badge) => (
-                        <span key={badge} className={`chat-badge ${badge}`}>
-                          {badge === "broadcaster"
-                            ? "LIVE"
-                            : badge === "moderator"
-                              ? "MOD"
-                              : badge === "subscriber"
-                                ? "SUB"
-                                : badge.slice(0, 3)}
-                        </span>
-                      ))}
-                      <span className="chat-author" style={{ color: msg.color }}>
-                        {msg.displayName}:
-                      </span>
-                      <span style={{ fontStyle: msg.isAction ? "italic" : "normal" }}>
-                        {segments.map((seg, i) =>
-                          seg.type === "text" ? (
-                            <React.Fragment key={i}>{seg.text}</React.Fragment>
-                          ) : (
-                            <img
-                              key={i}
-                              className="chat-emote"
-                              src={seg.url}
-                              alt={seg.code}
-                              title={`${seg.code} (${seg.provider})`}
-                              loading="lazy"
-                            />
-                          )
+                <React.Fragment key={msg.id}>
+                  <div
+                    className={`chat-msg ${msg.highlight ? `highlighted hl-${msg.highlight}` : ""}`}
+                  >
+                    {msg.highlight && (
+                      <div className="chat-highlight-banner">
+                        {msg.highlight === "watch-streak" ? (
+                          <Flame size={11} />
+                        ) : msg.highlight === "reward" ? (
+                          <Gift size={11} />
+                        ) : (
+                          <Sparkles size={11} />
                         )}
-                      </span>
+                        <span>{badgeTitle || "Highlight"}</span>
+                      </div>
+                    )}
+                    {msg.systemSubtitle && (
+                      <div className="chat-highlight-subtitle">{msg.systemSubtitle}</div>
+                    )}
+                    {msg.text && (
+                      <div>
+                        {msg.badges.slice(0, 3).map((badge) => (
+                          <span key={badge} className={`chat-badge ${badge}`}>
+                            {badge === "broadcaster"
+                              ? "LIVE"
+                              : badge === "moderator"
+                                ? "MOD"
+                                : badge === "subscriber"
+                                  ? "SUB"
+                                  : badge.slice(0, 3)}
+                          </span>
+                        ))}
+                        <span className="chat-author" style={{ color: msg.color }}>
+                          {msg.displayName}:
+                        </span>
+                        <span style={{ fontStyle: msg.isAction ? "italic" : "normal" }}>
+                          {segments.map((seg, i) =>
+                            seg.type === "text" ? (
+                              <React.Fragment key={i}>{seg.text}</React.Fragment>
+                            ) : (
+                              <img
+                                key={i}
+                                className="chat-emote"
+                                src={seg.url}
+                                alt={seg.code}
+                                title={`${seg.code} (${seg.provider})`}
+                                loading="lazy"
+                              />
+                            )
+                          )}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  {showDividerAfter && (
+                    <div className="chat-unread-divider" role="separator">
+                      <span>New while away</span>
                     </div>
                   )}
-                </div>
+                </React.Fragment>
               );
             })}
 

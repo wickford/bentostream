@@ -893,23 +893,23 @@ export const App: React.FC = () => {
         </div>
       </main>
 
-      {chatVisible && (
-        <ChatPanel
-          channel={showingDiscover ? null : focusedChannel}
-          channelId={focusedInfo?.id ?? null}
-          authSession={authSession}
-          preferNativeChat={settings.prefer_native_chat}
-          channelPoints={showingDiscover ? null : focusedPoints}
-          watchSession={showingDiscover ? null : focusedWatchSession}
-          watchTrackingEnabled={settings.watch_streak_tracking}
-          onToggleChatMode={handleToggleChatMode}
-          onCloseChat={() => setChatVisible(false)}
-          onOpenAuth={() => setAuthOpen(true)}
-          onOpenPointsDrawer={() => setPointsDrawerOpen(true)}
-          onOpenFirstPartyRewards={() => handleOpenFirstPartyRewards()}
-          onSessionUpdate={(s) => setAuthSession(s)}
-        />
-      )}
+      <ChatPanel
+        visible={chatVisible}
+        channel={showingDiscover ? null : focusedChannel}
+        channelId={focusedInfo?.id ?? null}
+        activeChannels={activeChannels}
+        authSession={authSession}
+        preferNativeChat={settings.prefer_native_chat}
+        channelPoints={showingDiscover ? null : focusedPoints}
+        watchSession={showingDiscover ? null : focusedWatchSession}
+        watchTrackingEnabled={settings.watch_streak_tracking}
+        onToggleChatMode={handleToggleChatMode}
+        onCloseChat={() => setChatVisible(false)}
+        onOpenAuth={() => setAuthOpen(true)}
+        onOpenPointsDrawer={() => setPointsDrawerOpen(true)}
+        onOpenFirstPartyRewards={() => handleOpenFirstPartyRewards()}
+        onSessionUpdate={(s) => setAuthSession(s)}
+      />
 
       {/* Modals */}
       {pointsDrawerOpen && focusedChannel && (

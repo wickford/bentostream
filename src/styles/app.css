@@ -2062,6 +2062,41 @@ select option {
   margin-bottom: 2px;
 }
 
+.chat-synced-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--accent-matcha-soft);
+  border: 1px solid rgba(62, 207, 142, 0.28);
+  color: var(--accent-matcha);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+.chat-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 6px 0 4px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--accent-vermilion);
+}
+
+.chat-unread-divider::before,
+.chat-unread-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: rgba(232, 93, 74, 0.42);
+}
+
 /* Chat Channel Points & Bonus Orbs Bar */
 
 .chat-points-bar {
