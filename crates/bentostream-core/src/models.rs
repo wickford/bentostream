@@ -134,7 +134,7 @@ pub struct AppSettings {
     pub auto_claim_channel_points: bool,
     #[serde(default = "default_true")]
     pub auto_claim_drops: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub prefetch_low_latency: bool,
     #[serde(default = "default_true")]
     pub auto_claim_moments: bool,
@@ -168,7 +168,7 @@ impl Default for AppSettings {
             auto_follow_raids: true,
             auto_claim_channel_points: true,
             auto_claim_drops: true,
-            prefetch_low_latency: true,
+            prefetch_low_latency: false,
             auto_claim_moments: true,
             mention_notifications_enabled: true,
         }

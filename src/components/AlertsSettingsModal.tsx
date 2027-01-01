@@ -271,14 +271,14 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
             </label>
           </div>
 
-          {/* Section 3: True Low-Latency Prefetch Streaming */}
+          {/* Section 3: Low-Latency HLS Streaming */}
           <div className="panel-section">
             <div className="panel-section-title">
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                 <Zap size={14} color="var(--accent-matcha)" />
-                True Low-Latency Prefetch Streaming
+                Low-Latency HLS Streaming
               </span>
-              <span className="meta-chip matcha mono">~1.5–2.5s</span>
+              <span className="meta-chip matcha mono">~3–4.5s · Stable</span>
             </div>
 
             <label className="points-toggle-row">
@@ -286,23 +286,13 @@ export const AlertsSettingsModal: React.FC<AlertsSettingsModalProps> = ({
                 type="checkbox"
                 checked={settings.low_latency}
                 disabled={saving}
-                onChange={() => patch({ low_latency: !settings.low_latency })}
-              />
-              <span>Request Twitch low-latency HLS playlists (<code>fast_bread=true</code>)</span>
-            </label>
-
-            <label className="points-toggle-row">
-              <input
-                type="checkbox"
-                checked={settings.prefetch_low_latency}
-                disabled={saving || !settings.low_latency}
                 onChange={() =>
-                  patch({ prefetch_low_latency: !settings.prefetch_low_latency })
+                  patch({ low_latency: !settings.low_latency, prefetch_low_latency: false })
                 }
               />
               <span>
-                Promote clean <code>#EXT-X-TWITCH-PREFETCH</code> edge segments &amp; stream live
-                chunks via local proxy (disable if your connection buffers on ultra-low latency)
+                Request Twitch low-latency HLS playlists (<code>fast_bread=true</code>) using
+                finalized 2s segments for smooth, artifact-free playback
               </span>
             </label>
           </div>

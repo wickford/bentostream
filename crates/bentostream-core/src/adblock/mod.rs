@@ -11,7 +11,7 @@ use tokio::sync::RwLock;
 
 use crate::adblock::hls_rewriter::{
     analyze_and_strip_media_playlist, parse_master_variants, pick_matching_variant,
-    promote_prefetch_segments, rewrite_master_playlist,
+    rewrite_master_playlist,
 };
 use crate::adblock::manifest::ManifestManager;
 use crate::models::{
@@ -434,7 +434,7 @@ impl AdblockEngine {
         let strategy = settings.active_strategy;
         let raw_media = gql.fetch_text_url(upstream_url).await?;
         let cache_key = (channel.to_lowercase(), quality.to_lowercase());
-        let enable_prefetch = settings.low_latency && settings.prefetch_low_latency;
+        let _ = proxy_base_url;
 
         {
             let mut s = self.stats.write().await;
@@ -442,19 +442,11 @@ impl AdblockEngine {
             s.active_strategy = strategy;
         }
 
+        // NOTE: Never promote `#EXT-X-TWITCH-PREFETCH` into synthetic `#EXTINF` segments for
+        // `hls.js`: Twitch prefetch URLs are still-encoding chunked transfers (and the 2nd hint
+        // frequently 404s until created), which causes XHR stalls, truncated 200-OK segments
+        // (green frames/flicker), and `FRAG_LOAD_ERROR` quality downgrades in browser MSE.
         if matches!(strategy, StrategyKind::Passthrough) {
-            if enable_prefetch {
-                let (promoted, urls) = promote_prefetch_segments(&raw_media, proxy_base_url);
-                if !urls.is_empty() {
-                    self.stats.write().await.prefetch_segments_promoted += urls.len() as u64;
-                }
-                return Ok(MediaPlaylistOutcome {
-                    playlist: promoted,
-                    ad_action: None,
-                    ad_break_duration_secs: None,
-                    prefetch_promoted: urls.len(),
-                });
-            }
             return Ok(MediaPlaylistOutcome {
                 playlist: raw_media,
                 ad_action: None,
@@ -480,19 +472,6 @@ impl AdblockEngine {
                         saved_at: Instant::now(),
                     },
                 );
-            }
-
-            if enable_prefetch {
-                let (promoted, urls) = promote_prefetch_segments(&raw_media, proxy_base_url);
-                if !urls.is_empty() {
-                    self.stats.write().await.prefetch_segments_promoted += urls.len() as u64;
-                }
-                return Ok(MediaPlaylistOutcome {
-                    playlist: promoted,
-                    ad_action: None,
-                    ad_break_duration_secs: None,
-                    prefetch_promoted: urls.len(),
-                });
             }
 
             return Ok(MediaPlaylistOutcome {

@@ -50,9 +50,6 @@ export const AdblockModal: React.FC<AdblockModalProps> = ({
   const [remoteUrl, setRemoteUrl] = useState(settings.remote_manifest_url);
   const [autoUpdate, setAutoUpdate] = useState(settings.auto_update_rules);
   const [lowLatency, setLowLatency] = useState(settings.low_latency);
-  const [prefetchLowLatency, setPrefetchLowLatency] = useState(
-    settings.prefetch_low_latency ?? true
-  );
   const [customProxyUrl, setCustomProxyUrl] = useState(
     settings.custom_proxies[0]?.url_template ?? ""
   );
@@ -89,7 +86,7 @@ export const AdblockModal: React.FC<AdblockModalProps> = ({
         remote_manifest_url: remoteUrl.trim(),
         auto_update_rules: autoUpdate,
         low_latency: lowLatency,
-        prefetch_low_latency: prefetchLowLatency,
+        prefetch_low_latency: false,
         custom_proxies,
       });
       await onRefreshStatus();
@@ -268,18 +265,6 @@ export const AdblockModal: React.FC<AdblockModalProps> = ({
                 onChange={(e) => setLowLatency(e.target.checked)}
               />
               Enable Low-Latency HLS (<code>fast_bread=true</code>)
-            </label>
-
-            <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
-              <input
-                type="checkbox"
-                checked={prefetchLowLatency}
-                disabled={!lowLatency}
-                onChange={(e) => setPrefetchLowLatency(e.target.checked)}
-              />
-              True Low-Latency Prefetch Streaming (~1.5–2.5s via{" "}
-              <code>#EXT-X-TWITCH-PREFETCH</code> ·{" "}
-              {(status?.stats.prefetch_segments_promoted ?? 0).toLocaleString()} segments promoted)
             </label>
           </div>
 

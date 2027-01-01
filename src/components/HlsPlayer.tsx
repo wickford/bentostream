@@ -42,7 +42,6 @@ interface HlsPlayerProps {
   avatarUrl?: string | null;
   slotIndex: number;
   lowLatency: boolean;
-  prefetchLowLatency?: boolean;
   isFocused: boolean;
   multiCount: number;
   theaterMode: boolean;
@@ -86,7 +85,6 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   avatarUrl = null,
   slotIndex,
   lowLatency,
-  prefetchLowLatency = true,
   isFocused,
   multiCount,
   theaterMode,
@@ -110,6 +108,8 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const wasPlayingRef = useRef(false);
   const endedReportedRef = useRef(false);
   const integrityRetriedRef = useRef(false);
+  const lastMediaRecoveryAtRef = useRef<number>(0);
+  const swappedAudioCodecAtRef = useRef<number>(0);
   const onStreamEndedRef = useRef(onStreamEnded);
   onStreamEndedRef.current = onStreamEnded;
   const onIntegrityRequiredRef = useRef(onIntegrityRequired);
@@ -132,7 +132,6 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const [adBanner, setAdBanner] = useState<{ action: string; secs: number | null } | null>(null);
   const [restrictedQualities, setRestrictedQualities] = useState<string[]>([]);
   const [turboActive, setTurboActive] = useState(false);
-  const [prefetchActive, setPrefetchActive] = useState(false);
 
   const {
     containerRef,
@@ -311,12 +310,11 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
     setAdBanner(null);
     setRestrictedQualities([]);
     setTurboActive(false);
-    setPrefetchActive(false);
     setIsBuffering(false);
     wasPlayingRef.current = false;
     endedReportedRef.current = false;
-
-    const usePrefetchTuning = lowLatency && prefetchLowLatency;
+    lastMediaRecoveryAtRef.current = 0;
+    swappedAudioCodecAtRef.current = 0;
 
     const reportEndedOnce = () => {
       if (endedReportedRef.current) return;
@@ -333,27 +331,16 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       if (cancelled) return;
 
       if (HlsCtor.isSupported()) {
-        const hls = new HlsCtor(
-          usePrefetchTuning
-            ? {
-                lowLatencyMode: true,
-                liveSyncDuration: 2.2,
-                liveMaxLatencyDuration: 5.5,
-                maxLiveSyncPlaybackRate: 1.15,
-                highBufferWatchdogPeriod: 1,
-                maxBufferLength: 10,
-                backBufferLength: 8,
-                enableWorker: true,
-              }
-            : {
-                lowLatencyMode: lowLatency,
-                liveSyncDurationCount: lowLatency ? 2 : 3,
-                liveMaxLatencyDurationCount: lowLatency ? 5 : 8,
-                maxBufferLength: 16,
-                backBufferLength: 10,
-                enableWorker: true,
-              }
-        );
+        const hls = new HlsCtor({
+          lowLatencyMode: lowLatency,
+          liveSyncDurationCount: lowLatency ? 2 : 3,
+          liveMaxLatencyDurationCount: lowLatency ? 5 : 8,
+          maxBufferLength: 16,
+          backBufferLength: 10,
+          enableWorker: true,
+          // Keep manually selected quality (e.g. 1080p) strictly locked across transient CDN errors
+          preserveManualLevelOnError: true,
+        });
         hlsRef.current = hls;
 
         hls.on(HlsCtor.Events.MANIFEST_LOADED, (_evt, data) => {
@@ -412,10 +399,6 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           if (cancelled) return;
           const adAction = readXhrHeader(data.networkDetails, "x-bento-ad-action");
           const adSecsRaw = readXhrHeader(data.networkDetails, "x-bento-ad-break-secs");
-          const prefetchCount = Number(
-            readXhrHeader(data.networkDetails, "x-bento-prefetch-promoted") || "0"
-          );
-          setPrefetchActive(Number.isFinite(prefetchCount) && prefetchCount > 0);
           if (adAction) {
             const parsedSecs = adSecsRaw ? Number(adSecsRaw) : NaN;
             setAdBanner({
@@ -487,7 +470,20 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
               hls.startLoad();
             }
           } else if (data.type === HlsCtor.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
+            const now = Date.now();
+            if (now - lastMediaRecoveryAtRef.current > 5_000) {
+              lastMediaRecoveryAtRef.current = now;
+              hls.recoverMediaError();
+            } else if (now - swappedAudioCodecAtRef.current > 15_000) {
+              swappedAudioCodecAtRef.current = now;
+              hls.swapAudioCodec();
+              hls.recoverMediaError();
+            } else {
+              setStatus("error");
+              setIsBuffering(false);
+              setErrorMsg(`Media decode error (${data.details}). Click Retry to reload stream.`);
+              hls.destroy();
+            }
           } else {
             setStatus("error");
             setIsBuffering(false);
@@ -531,20 +527,17 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
       window.clearInterval(latencyTimer);
       destroyExisting();
     };
-  }, [
-    channel,
-    lowLatency,
-    prefetchLowLatency,
-    reloadNonce,
-    sleeping,
-    setMuted,
-    setIsBuffering,
-    videoRef,
-  ]);
+  }, [channel, lowLatency, reloadNonce, sleeping, setMuted, setIsBuffering, videoRef]);
 
   const handleQualityChange = (idx: number) => {
     setCurrentLevel(idx);
+    if (idx >= 0) {
+      setEcoCapped(false);
+    }
     if (hlsRef.current) {
+      if (idx >= 0) {
+        hlsRef.current.autoLevelCapping = -1;
+      }
       hlsRef.current.currentLevel = idx;
     }
   };
@@ -751,15 +744,6 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
             >
               {activeRes}
               {activeCodec ? ` · ${activeCodec}` : ""}
-            </span>
-          )}
-          {!sleeping && prefetchActive && (
-            <span
-              className="meta-chip matcha mono tile-res-chip"
-              style={{ background: "rgba(18,21,25,0.84)" }}
-              title="True low-latency Twitch prefetch streaming active (~1.5-2.5s latency)"
-            >
-              LL Prefetch
             </span>
           )}
           {!sleeping && turboActive && (
