@@ -17,10 +17,20 @@ export interface ChatMessage {
   isAction: boolean;
   timestamp: number;
   isSystem?: boolean;
+  isHistorical?: boolean;
   highlight?: ChatHighlightKind;
   highlightLabel?: string;
   systemSubtitle?: string;
   customRewardId?: string;
+  replyParentMsgId?: string;
+  replyParentDisplayName?: string;
+  replyParentMsgBody?: string;
+}
+
+export interface ChatReplyTarget {
+  id: string;
+  displayName: string;
+  text: string;
 }
 
 export interface ChatConnectionOptions {
@@ -118,6 +128,10 @@ export function parseIrcLine(rawLine: string): ChatMessage | null {
   const { tags, body } = splitTagsAndBody(rawLine);
   if (!body) return null;
 
+  const parsedTs = tags["tmi-sent-ts"] ? Number(tags["tmi-sent-ts"]) : NaN;
+  const timestamp = Number.isFinite(parsedTs) && parsedTs > 0 ? parsedTs : Date.now();
+  const isHistorical = tags["historical"] === "1" || undefined;
+
   const privmsgMatch = body.match(/^:([^!\s]+)![^\s]+ PRIVMSG #([^\s]+) :(.*)$/);
   if (privmsgMatch) {
     const username = privmsgMatch[1];
@@ -148,8 +162,13 @@ export function parseIrcLine(rawLine: string): ChatMessage | null {
       highlightLabel = "Channel Points Redemption";
     }
 
+    const replyParentMsgId = tags["reply-parent-msg-id"] || undefined;
+    const replyParentDisplayName =
+      tags["reply-parent-display-name"] || tags["reply-parent-user-login"] || undefined;
+    const replyParentMsgBody = tags["reply-parent-msg-body"] || undefined;
+
     return {
-      id: tags["id"] || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id: tags["id"] || `${timestamp}-${Math.random().toString(36).slice(2, 8)}`,
       channel,
       username,
       displayName,
@@ -158,10 +177,14 @@ export function parseIrcLine(rawLine: string): ChatMessage | null {
       emotesTag: tags["emotes"] || undefined,
       text,
       isAction,
-      timestamp: Date.now(),
+      timestamp,
+      isHistorical,
       highlight,
       highlightLabel,
       customRewardId,
+      replyParentMsgId,
+      replyParentDisplayName,
+      replyParentMsgBody,
     };
   }
 
@@ -221,7 +244,7 @@ export function parseIrcLine(rawLine: string): ChatMessage | null {
     if (!text && !systemSubtitle) return null;
 
     return {
-      id: tags["id"] || `un-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      id: tags["id"] || `un-${timestamp}-${Math.random().toString(36).slice(2, 8)}`,
       channel,
       username,
       displayName,
@@ -230,7 +253,8 @@ export function parseIrcLine(rawLine: string): ChatMessage | null {
       emotesTag: tags["emotes"] || undefined,
       text,
       isAction: false,
-      timestamp: Date.now(),
+      timestamp,
+      isHistorical,
       highlight,
       highlightLabel,
       systemSubtitle,
@@ -456,7 +480,53 @@ export class TwitchChatHub {
     }
   }
 
-  sendMessage(channel: string, text: string): boolean {
+  /**
+   * Prepends recent historical IRC frames (from recent-messages backfill) right after the
+   * initial system join line, deduplicating against already-received live messages.
+   */
+  prependHistoricalFrames(channel: string, rawLines: string[]): number {
+    const cleanChannel = channel.trim().toLowerCase();
+    if (!this.desiredChannels.has(cleanChannel) || rawLines.length === 0) return 0;
+
+    let buf = this.buffers.get(cleanChannel);
+    if (!buf) {
+      buf = [];
+      this.buffers.set(cleanChannel, buf);
+    }
+
+    const seenIds = new Set<string>(buf.map((m) => m.id));
+    const historical: ChatMessage[] = [];
+    for (const raw of rawLines) {
+      const parsed = parseIrcLine(raw);
+      if (!parsed) continue;
+      if (seenIds.has(parsed.id)) continue;
+      seenIds.add(parsed.id);
+      historical.push({
+        ...parsed,
+        channel: cleanChannel,
+        isHistorical: true,
+      });
+    }
+
+    if (historical.length === 0) return 0;
+
+    const hasLeadingJoinBanner = buf.length > 0 && buf[0].isSystem && buf[0].id.startsWith("sys-join-");
+    const nextBuf = hasLeadingJoinBanner
+      ? [buf[0], ...historical, ...buf.slice(1)]
+      : [...historical, ...buf];
+
+    if (nextBuf.length > this.maxMessages) {
+      nextBuf.splice(0, nextBuf.length - this.maxMessages);
+    }
+    this.buffers.set(cleanChannel, nextBuf);
+
+    if (this.focusedChannel === cleanChannel) {
+      this.flushFocusedNow();
+    }
+    return historical.length;
+  }
+
+  sendMessage(channel: string, text: string, replyTo?: ChatReplyTarget): boolean {
     const cleanChannel = channel.trim().toLowerCase();
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return false;
     if (!this.token || !this.login || this.authRejected || !this.welcomed) return false;
@@ -465,7 +535,13 @@ export class TwitchChatHub {
     const clean = text.replace(/[\r\n]+/g, " ").trim();
     if (!clean) return false;
 
-    this.ws.send(`PRIVMSG #${cleanChannel} :${clean}`);
+    const safeReplyId = replyTo?.id ? replyTo.id.replace(/[\r\n;\s]+/g, "") : "";
+    if (safeReplyId) {
+      this.ws.send(`@reply-parent-msg-id=${safeReplyId} PRIVMSG #${cleanChannel} :${clean}`);
+    } else {
+      this.ws.send(`PRIVMSG #${cleanChannel} :${clean}`);
+    }
+
     this.pushToBuffer(cleanChannel, {
       id: `self-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       channel: cleanChannel,
@@ -476,6 +552,9 @@ export class TwitchChatHub {
       text: clean,
       isAction: false,
       timestamp: Date.now(),
+      replyParentMsgId: safeReplyId || undefined,
+      replyParentDisplayName: safeReplyId ? replyTo?.displayName : undefined,
+      replyParentMsgBody: safeReplyId ? replyTo?.text : undefined,
     });
     if (this.focusedChannel === cleanChannel) {
       this.flushFocusedNow();

@@ -56,6 +56,11 @@ export async function getHlsMasterUrl(channel: string, cacheBust?: number): Prom
   return `${base}/api/hls/${encodeURIComponent(channel.toLowerCase())}/master.m3u8${suffix}`;
 }
 
+export async function getVodMasterUrl(vodId: string): Promise<string> {
+  const base = await resolveApiBase();
+  return `${base}/api/hls/vod/${encodeURIComponent(vodId)}/master.m3u8`;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const base = await resolveApiBase();
   const resp = await fetch(`${base}${path}`, {
@@ -234,6 +239,14 @@ export const api = {
   getChannelPoints: (login: string) =>
     request<ChannelPointsInfo>(
       `/api/twitch/channel-points/${encodeURIComponent(login.toLowerCase())}`
+    ),
+  getChannelArchive: (login: string, period: import("../types").ClipPeriod = "LAST_WEEK") =>
+    request<import("../types").ChannelArchiveResponse>(
+      `/api/twitch/archive/${encodeURIComponent(login.toLowerCase())}?period=${encodeURIComponent(period)}`
+    ),
+  getRecentMessages: (channel: string, limit = 50) =>
+    request<import("../types").RecentMessagesResponse>(
+      `/api/twitch/recent-messages/${encodeURIComponent(channel.toLowerCase())}?limit=${limit}`
     ),
 
   // Watch Streak & Channel Points Watch-Time Tracking

@@ -1,19 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  Columns2,
   Compass,
+  Film,
   Flame,
   GripVertical,
   LayoutGrid,
+  Leaf,
   MessageSquare,
   PanelRightOpen,
   ShieldCheck,
   Users,
+  Volume2,
   X,
 } from "lucide-react";
 import { api, openTwitchRewardsPanel, syncTwitchRewardsPanel } from "./api/client";
 import { AdblockModal } from "./components/AdblockModal";
 import { AuthModal } from "./components/AuthModal";
 import { BentoSelect } from "./components/BentoSelect";
+import { ChannelArchiveView } from "./components/ChannelArchiveView";
 import { ChannelPointsDrawer } from "./components/ChannelPointsDrawer";
 import { ChatPanel } from "./components/ChatPanel";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
@@ -57,6 +62,10 @@ const DEFAULT_SETTINGS: AppSettings = {
   custom_proxies: [],
   watch_streak_tracking: true,
   auto_sync_rewards_panel: true,
+  bento_layout: "grid",
+  auto_downgrade_unfocused: true,
+  audio_follows_focus: true,
+  chat_backfill_enabled: true,
 };
 
 export const App: React.FC = () => {
@@ -74,6 +83,7 @@ export const App: React.FC = () => {
   // Playback & Workspace state
   const [activeChannels, setActiveChannels] = useState<string[]>([]);
   const [focusedChannel, setFocusedChannel] = useState<string | null>(null);
+  const [archiveChannel, setArchiveChannel] = useState<string | null>(null);
   const [showingDiscover, setShowingDiscover] = useState(true);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [chatVisible, setChatVisible] = useState(true);
@@ -309,11 +319,25 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
-  const handleWatchChannel = (login: string, info?: ChannelStatus) => {
+  useEffect(() => {
+    if (!archiveChannel) return;
+    if (!channelMapRef.current[archiveChannel]?.id) {
+      refreshTrackedChannels([archiveChannel]);
+    }
+  }, [archiveChannel, refreshTrackedChannels]);
+
+  const handleWatchChannel = (login: string, info?: ChannelStatus, forceLive = false) => {
     const norm = login.toLowerCase();
     if (info) {
       setChannelMap((prev) => ({ ...prev, [norm]: info }));
     }
+    const known = info ?? channelMapRef.current[norm];
+    if (!forceLive && known && !known.is_live) {
+      setArchiveChannel(norm);
+      setShowingDiscover(false);
+      return;
+    }
+    setArchiveChannel(null);
     setActiveChannels((prev) => (prev.includes(norm) ? prev : [norm]));
     setFocusedChannel(norm);
     setShowingDiscover(false);
@@ -326,6 +350,7 @@ export const App: React.FC = () => {
     if (info) {
       setChannelMap((prev) => ({ ...prev, [norm]: info }));
     }
+    setArchiveChannel(null);
     setActiveChannels((prev) => {
       if (prev.includes(norm)) return prev;
       if (prev.length >= 4) {
@@ -365,6 +390,14 @@ export const App: React.FC = () => {
 
   const handleMoveStreamSlot = useCallback((channel: string, delta: -1 | 1) => {
     setActiveChannels((prev) => moveStreamByOffset(prev, channel, delta));
+  }, []);
+
+  const handlePromoteSpotlight = useCallback((channel: string) => {
+    setActiveChannels((prev) => {
+      if (prev.length < 2 || prev[0] === channel) return prev;
+      return swapStreams(prev, channel, prev[0]);
+    });
+    setFocusedChannel(channel);
   }, []);
 
   const startStreamPointerDrag = useCallback((e: React.PointerEvent, channel: string) => {
@@ -583,6 +616,17 @@ export const App: React.FC = () => {
   );
 
   const focusedInfo = focusedChannel ? channelMap[focusedChannel] : null;
+  const archiveInfo = archiveChannel ? channelMap[archiveChannel] ?? null : null;
+  const effectiveChatChannel = archiveChannel ?? (showingDiscover ? null : focusedChannel);
+  const effectiveChatInfo = effectiveChatChannel ? channelMap[effectiveChatChannel] ?? null : null;
+  const effectiveChatActiveChannels = useMemo(
+    () =>
+      archiveChannel
+        ? Array.from(new Set([...activeChannels, archiveChannel]))
+        : activeChannels,
+    [activeChannels, archiveChannel]
+  );
+
   const focusedPoints = focusedChannel ? channelPointsMap[focusedChannel] ?? null : null;
   const focusedWatchSession = useMemo(
     () =>
@@ -596,6 +640,8 @@ export const App: React.FC = () => {
     const match = folderStore.folders.find((f) => f.channels.includes(focusedChannel));
     return match?.id ?? "";
   }, [focusedChannel, folderStore]);
+
+  const isSpotlightLayout = settings.bento_layout === "spotlight" && activeChannels.length > 1;
 
   const shellClasses = [
     "app-shell",
@@ -615,13 +661,17 @@ export const App: React.FC = () => {
         channelMap={channelMap}
         activeChannels={activeChannels}
         focusedChannel={focusedChannel}
+        archiveChannel={archiveChannel}
         showingDiscover={showingDiscover}
         refreshing={refreshingLive}
         authSession={authSession}
         adblockStatus={adblockStatus}
         onSelectChannel={(login) => handleWatchChannel(login)}
         onAddToMultiView={(login) => handleAddToMultiView(login)}
-        onOpenDiscover={() => setShowingDiscover(true)}
+        onOpenDiscover={() => {
+          setArchiveChannel(null);
+          setShowingDiscover(true);
+        }}
         onRefreshLive={() => {
           refreshTrackedChannels();
           refreshTopStreams();
@@ -646,8 +696,11 @@ export const App: React.FC = () => {
         <header className="stage-topbar">
           <div className="stage-tabs">
             <button
-              className={`stream-tab ${showingDiscover ? "active" : ""}`}
-              onClick={() => setShowingDiscover(true)}
+              className={`stream-tab ${showingDiscover && !archiveChannel ? "active" : ""}`}
+              onClick={() => {
+                setArchiveChannel(null);
+                setShowingDiscover(true);
+              }}
             >
               <Compass size={13} />
               Discover Live
@@ -655,7 +708,7 @@ export const App: React.FC = () => {
 
             {activeChannels.map((ch, idx) => {
               const info = channelMap[ch];
-              const isCurrent = !showingDiscover && focusedChannel === ch;
+              const isCurrent = !showingDiscover && !archiveChannel && focusedChannel === ch;
               const isTabDragging = Boolean(streamDrag?.active && streamDrag.channel === ch);
               const isTabTarget = Boolean(streamDrag?.active && streamDropTarget === ch);
               return (
@@ -672,6 +725,7 @@ export const App: React.FC = () => {
                   }}
                   onClick={() => {
                     if (Date.now() < suppressTabClickUntilRef.current) return;
+                    setArchiveChannel(null);
                     setFocusedChannel(ch);
                     setShowingDiscover(false);
                   }}
@@ -701,14 +755,81 @@ export const App: React.FC = () => {
                 </div>
               );
             })}
+
+            {archiveChannel && (
+              <div
+                className="stream-tab active"
+                role="button"
+                tabIndex={0}
+                title={`${archiveInfo?.display_name ?? archiveChannel} VODs, Clips & Offline Chat`}
+              >
+                <Film size={12} color="var(--accent-amber)" />
+                <span>{archiveInfo?.display_name ?? archiveChannel} · Archive</span>
+                <button
+                  className="stream-tab-close"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setArchiveChannel(null);
+                    if (activeChannels.length === 0) setShowingDiscover(true);
+                  }}
+                  title="Close archive view"
+                >
+                  <X size={12} />
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="stage-topbar-right">
-            {activeChannels.length > 1 && (
-              <span className="meta-chip vermilion mono" title="Drag stream handles or tabs to reorder">
-                <LayoutGrid size={11} />
-                Bento {activeChannels.length}x
-              </span>
+            {!showingDiscover && !archiveChannel && activeChannels.length > 1 && (
+              <>
+                <button
+                  id="btn-toggle-bento-layout"
+                  className={`meta-chip mono ${isSpotlightLayout ? "vermilion" : ""}`}
+                  onClick={() =>
+                    handleSaveSettings({
+                      ...settings,
+                      bento_layout: isSpotlightLayout ? "grid" : "spotlight",
+                    })
+                  }
+                  title={
+                    isSpotlightLayout
+                      ? "Spotlight layout active (1 primary + side stack) — click for equal Grid"
+                      : "Equal Grid layout active — click for Spotlight (1 big + side stack)"
+                  }
+                >
+                  {isSpotlightLayout ? <Columns2 size={11} /> : <LayoutGrid size={11} />}
+                  {isSpotlightLayout ? "Spotlight" : `Grid ${activeChannels.length}x`}
+                </button>
+                <button
+                  id="btn-toggle-eco-480p"
+                  className={`meta-chip mono ${settings.auto_downgrade_unfocused ? "matcha" : ""}`}
+                  onClick={() =>
+                    handleSaveSettings({
+                      ...settings,
+                      auto_downgrade_unfocused: !settings.auto_downgrade_unfocused,
+                    })
+                  }
+                  title="Auto-cap unfocused Bento tiles to ≤480p to save CPU, GPU & bandwidth"
+                >
+                  <Leaf size={11} />
+                  Eco 480p
+                </button>
+                <button
+                  id="btn-toggle-audio-focus"
+                  className={`meta-chip mono ${settings.audio_follows_focus ? "amber" : ""}`}
+                  onClick={() =>
+                    handleSaveSettings({
+                      ...settings,
+                      audio_follows_focus: !settings.audio_follows_focus,
+                    })
+                  }
+                  title="Clicking a Bento tile automatically unmutes it and mutes the other tiles"
+                >
+                  <Volume2 size={11} />
+                  Audio Focus
+                </button>
+              </>
             )}
             <button
               className="meta-chip matcha mono"
@@ -733,7 +854,20 @@ export const App: React.FC = () => {
         </header>
 
         <div className="stage-body">
-          {showingDiscover || activeChannels.length === 0 ? (
+          {archiveChannel ? (
+            <ChannelArchiveView
+              channel={archiveChannel}
+              info={archiveInfo}
+              onWatchLive={
+                archiveInfo?.is_live
+                  ? () => handleWatchChannel(archiveChannel, archiveInfo, true)
+                  : undefined
+              }
+              onBackToLive={
+                activeChannels.length > 0 ? () => setArchiveChannel(null) : undefined
+              }
+            />
+          ) : showingDiscover || activeChannels.length === 0 ? (
             <DiscoverView
               streams={topStreams}
               loading={loadingTop}
@@ -747,7 +881,11 @@ export const App: React.FC = () => {
             />
           ) : (
             <div className="player-workspace">
-              <div className={`bento-grid count-${Math.min(4, activeChannels.length)}`}>
+              <div
+                className={`bento-grid count-${Math.min(4, activeChannels.length)} ${
+                  isSpotlightLayout ? "layout-spotlight" : ""
+                }`}
+              >
                 {stableDomChannels.map((ch) => {
                   const slotIndex = activeChannels.indexOf(ch);
                   const dragSourceInfo = streamDrag?.channel
@@ -763,6 +901,9 @@ export const App: React.FC = () => {
                       isFocused={focusedChannel === ch}
                       multiCount={activeChannels.length}
                       theaterMode={theaterMode}
+                      autoDowngradeUnfocused={settings.auto_downgrade_unfocused}
+                      audioFollowsFocus={settings.audio_follows_focus}
+                      isSpotlightMode={isSpotlightLayout}
                       isDragging={Boolean(streamDrag?.active && streamDrag.channel === ch)}
                       isDropTarget={Boolean(streamDrag?.active && streamDropTarget === ch)}
                       dragSourceName={
@@ -773,6 +914,7 @@ export const App: React.FC = () => {
                       onFocus={() => setFocusedChannel(ch)}
                       onClose={() => handleCloseStream(ch)}
                       onToggleTheater={() => setTheaterMode((v) => !v)}
+                      onPromoteSpotlight={() => handlePromoteSpotlight(ch)}
                       onStartTileDrag={(e) => startStreamPointerDrag(e, ch)}
                       onMoveSlot={(delta) => handleMoveStreamSlot(ch, delta)}
                       onTelemetry={(t) => {
@@ -839,6 +981,15 @@ export const App: React.FC = () => {
 
                   <div className="stream-info-right">
                     <button
+                      id="btn-stream-vods-clips"
+                      className="pill-btn"
+                      onClick={() => setArchiveChannel(focusedChannel)}
+                      title="Browse this streamer's past broadcasts (VODs) and top Clips"
+                    >
+                      <Film size={13} />
+                      VODs &amp; Clips
+                    </button>
+                    <button
                       id="btn-stream-points-streak"
                       className={`pill-btn ${
                         focusedWatchSession?.orb_due
@@ -895,19 +1046,21 @@ export const App: React.FC = () => {
 
       <ChatPanel
         visible={chatVisible}
-        channel={showingDiscover ? null : focusedChannel}
-        channelId={focusedInfo?.id ?? null}
-        activeChannels={activeChannels}
+        channel={effectiveChatChannel}
+        channelId={effectiveChatInfo?.id ?? null}
+        activeChannels={effectiveChatActiveChannels}
+        isOfflineChannel={Boolean(archiveChannel && !effectiveChatInfo?.is_live)}
+        chatBackfillEnabled={settings.chat_backfill_enabled}
         authSession={authSession}
         preferNativeChat={settings.prefer_native_chat}
-        channelPoints={showingDiscover ? null : focusedPoints}
-        watchSession={showingDiscover ? null : focusedWatchSession}
+        channelPoints={archiveChannel || showingDiscover ? null : focusedPoints}
+        watchSession={archiveChannel || showingDiscover ? null : focusedWatchSession}
         watchTrackingEnabled={settings.watch_streak_tracking}
         onToggleChatMode={handleToggleChatMode}
         onCloseChat={() => setChatVisible(false)}
         onOpenAuth={() => setAuthOpen(true)}
         onOpenPointsDrawer={() => setPointsDrawerOpen(true)}
-        onOpenFirstPartyRewards={() => handleOpenFirstPartyRewards()}
+        onOpenFirstPartyRewards={() => handleOpenFirstPartyRewards(effectiveChatChannel ?? undefined)}
         onSessionUpdate={(s) => setAuthSession(s)}
       />
 

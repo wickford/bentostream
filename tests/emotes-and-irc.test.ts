@@ -73,6 +73,19 @@ describe("Twitch IRC parser", () => {
     expect(rw?.customRewardId).toBe("reward-uuid-42");
     expect(rw?.text).toBe("Drink water!");
   });
+
+  it("parses reply thread metadata and historical backfill tags", () => {
+    const raw =
+      "@display-name=Responder;historical=1;id=rep-99;reply-parent-display-name=OriginalUser;reply-parent-msg-body=what\\sgame\\sis\\sthis?;reply-parent-msg-id=orig-42;tmi-sent-ts=1767200000000 :responder!r@r.tmi.twitch.tv PRIVMSG #quin69 :@OriginalUser Path of Exile 2";
+    const parsed = parseIrcLine(raw);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.isHistorical).toBe(true);
+    expect(parsed?.timestamp).toBe(1767200000000);
+    expect(parsed?.replyParentMsgId).toBe("orig-42");
+    expect(parsed?.replyParentDisplayName).toBe("OriginalUser");
+    expect(parsed?.replyParentMsgBody).toBe("what game is this?");
+    expect(parsed?.text).toBe("@OriginalUser Path of Exile 2");
+  });
 });
 
 describe("TwitchChatHub multi-channel buffering", () => {
@@ -141,6 +154,38 @@ describe("TwitchChatHub multi-channel buffering", () => {
     hub.disconnect();
   });
 
+  it("prepends historical backfill frames chronologically after join banner and deduplicates live IDs", () => {
+    const deliveries: ChatMessage[][] = [];
+    const hub = new TwitchChatHub({
+      maxMessagesPerChannel: 20,
+      onFocusedMessages: (_ch, msgs) => deliveries.push(msgs),
+      onStateChange: () => {},
+    });
+
+    hub.setChannels(["quin69"]);
+    hub.setFocusedChannel("quin69");
+
+    // One live message arrives before backfill completes
+    hub.ingestRawFrame(
+      "@display-name=LiveViewer;id=live-1 :liveviewer!l@l.tmi.twitch.tv PRIVMSG #quin69 :just arrived"
+    );
+
+    const inserted = hub.prependHistoricalFrames("quin69", [
+      "@display-name=Old1;historical=1;id=hist-1 :old1!o@o.tmi.twitch.tv PRIVMSG #quin69 :earlier 1",
+      "@display-name=Old2;historical=1;id=hist-2 :old2!o@o.tmi.twitch.tv PRIVMSG #quin69 :earlier 2",
+      "@display-name=DupLive;historical=1;id=live-1 :liveviewer!l@l.tmi.twitch.tv PRIVMSG #quin69 :duplicate",
+    ]);
+
+    expect(inserted).toBe(2);
+    const msgs = hub.getMessages("quin69");
+    expect(msgs[0].isSystem).toBe(true);
+    expect(msgs.slice(1).map((m) => m.id)).toEqual(["hist-1", "hist-2", "live-1"]);
+    expect(msgs[1].isHistorical).toBe(true);
+    expect(msgs[3].isHistorical).toBeUndefined();
+    expect(hub.getUnreadCount("quin69")).toBe(0);
+    hub.disconnect();
+  });
+
   it("caps per-channel buffers to bound memory under high chat volume", () => {
     const hub = new TwitchChatHub({
       maxMessagesPerChannel: 5,
@@ -185,5 +230,56 @@ describe("Emote tokenizer", () => {
     expect(segs[1]).toEqual({ type: "text", text: " nice play " });
     expect(segs[2]).toMatchObject({ type: "emote", code: "KEKW", provider: "7tv" });
     expect(segs[3]).toEqual({ type: "text", text: " !" });
+  });
+
+  it("stacks 7TV/BTTV zero-width emotes onto the preceding emote across spaces", () => {
+    const thirdParty = new Map<string, EmoteItem>([
+      [
+        "catJAM",
+        {
+          code: "catJAM",
+          url: "https://cdn.7tv.app/emote/catjam/2x.webp",
+          provider: "7tv",
+          animated: true,
+          zero_width: false,
+        },
+      ],
+      [
+        "RainTime",
+        {
+          code: "RainTime",
+          url: "https://cdn.7tv.app/emote/raintime/2x.webp",
+          provider: "7tv",
+          animated: true,
+          zero_width: true,
+        },
+      ],
+      [
+        "cvHazmat",
+        {
+          code: "cvHazmat",
+          url: "https://cdn.betterttv.net/emote/cvhazmat/2x",
+          provider: "bttv",
+          animated: false,
+          zero_width: true,
+        },
+      ],
+    ]);
+
+    const segs = tokenizeChatMessage("catJAM RainTime cvHazmat vibe", undefined, thirdParty);
+    expect(segs).toHaveLength(2);
+    expect(segs[0]).toMatchObject({
+      type: "emote",
+      code: "catJAM",
+      overlays: [
+        { code: "RainTime", provider: "7tv" },
+        { code: "cvHazmat", provider: "bttv" },
+      ],
+    });
+    expect(segs[1]).toEqual({ type: "text", text: " vibe" });
+
+    // Leading zero-width emote with no base emote stays visible standalone
+    const standalone = tokenizeChatMessage("RainTime solo", undefined, thirdParty);
+    expect(standalone[0]).toMatchObject({ type: "emote", code: "RainTime", zeroWidth: true });
   });
 });

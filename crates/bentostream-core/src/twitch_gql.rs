@@ -7,8 +7,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::models::{
-    AdblockManifest, ChannelPointsAutomaticReward, ChannelPointsCustomReward, ChannelPointsInfo,
-    ChannelStatus, LiveStreamInfo, TokenProfile,
+    AdblockManifest, ChannelArchiveResponse, ChannelPointsAutomaticReward,
+    ChannelPointsCustomReward, ChannelPointsInfo, ChannelStatus, ClipItem, ClipQuality,
+    LiveStreamInfo, TokenProfile, VodItem,
 };
 
 #[derive(Debug, Clone)]
@@ -664,6 +665,349 @@ impl TwitchGqlClient {
             custom_rewards,
             automatic_rewards,
         })
+    }
+
+    /// Fetches a channel's recent past broadcasts (VODs) and Clips (with signed MP4 URLs).
+    pub async fn fetch_channel_archive(
+        &self,
+        manifest: &AdblockManifest,
+        login: &str,
+        clip_period: &str,
+    ) -> Result<ChannelArchiveResponse> {
+        let clean = login.trim().to_lowercase();
+        if clean.is_empty() {
+            return Err(anyhow!("channel login cannot be empty"));
+        }
+
+        let period = match clip_period.trim().to_uppercase().as_str() {
+            "LAST_DAY" => "LAST_DAY",
+            "LAST_MONTH" => "LAST_MONTH",
+            "ALL_TIME" => "ALL_TIME",
+            _ => "LAST_WEEK",
+        };
+
+        let body = json!({
+            "query": r#"query($login: String!, $period: ClipsPeriod!) {
+                user(login: $login) {
+                    id
+                    login
+                    videos(first: 16, type: ARCHIVE, sort: TIME) {
+                        edges {
+                            node {
+                                id
+                                title
+                                lengthSeconds
+                                viewCount
+                                publishedAt
+                                previewThumbnailURL(width: 440, height: 248)
+                                game { displayName name }
+                            }
+                        }
+                    }
+                    clips(first: 16, criteria: { period: $period }) {
+                        edges {
+                            node {
+                                id
+                                slug
+                                title
+                                durationSeconds
+                                viewCount
+                                createdAt
+                                thumbnailURL
+                                curator { displayName login }
+                                game { displayName name }
+                                videoQualities { quality frameRate sourceURL }
+                                playbackAccessToken(params: { platform: "web", playerBackend: "mediaplayer", playerType: "site" }) {
+                                    signature
+                                    value
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+            "variables": {
+                "login": clean,
+                "period": period
+            }
+        });
+
+        let data = self
+            .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body)
+            .await?;
+
+        let user = data
+            .pointer("/data/user")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| anyhow!("Twitch channel '{}' not found", clean))?;
+
+        let mut vods = Vec::new();
+        if let Some(edges) = user.pointer("/videos/edges").and_then(|v| v.as_array()) {
+            for edge in edges {
+                let Some(node) = edge.get("node") else { continue };
+                let id = node.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() {
+                    continue;
+                }
+                vods.push(VodItem {
+                    id: id.to_string(),
+                    title: node
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Past Broadcast")
+                        .to_string(),
+                    length_seconds: node
+                        .get("lengthSeconds")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    view_count: node.get("viewCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                    published_at: node
+                        .get("publishedAt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    thumbnail_url: node
+                        .get("previewThumbnailURL")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()),
+                    game_name: node
+                        .pointer("/game/displayName")
+                        .or_else(|| node.pointer("/game/name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Just Chatting")
+                        .to_string(),
+                });
+            }
+        }
+
+        let mut clips = Vec::new();
+        if let Some(edges) = user.pointer("/clips/edges").and_then(|v| v.as_array()) {
+            for edge in edges {
+                let Some(node) = edge.get("node") else { continue };
+                let slug = node.get("slug").and_then(|v| v.as_str()).unwrap_or_default();
+                if slug.is_empty() {
+                    continue;
+                }
+                let sig = node
+                    .pointer("/playbackAccessToken/signature")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                let val = node
+                    .pointer("/playbackAccessToken/value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+
+                let mut qualities = Vec::new();
+                if let Some(q_arr) = node.get("videoQualities").and_then(|v| v.as_array()) {
+                    for q in q_arr {
+                        let source_url = q
+                            .get("sourceURL")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if source_url.is_empty() {
+                            continue;
+                        }
+                        let playback_url = if !sig.is_empty() && !val.is_empty() {
+                            match url::Url::parse(source_url) {
+                                Ok(mut u) => {
+                                    u.query_pairs_mut()
+                                        .append_pair("sig", sig)
+                                        .append_pair("token", val);
+                                    u.to_string()
+                                }
+                                Err(_) => source_url.to_string(),
+                            }
+                        } else {
+                            source_url.to_string()
+                        };
+                        qualities.push(ClipQuality {
+                            quality: q
+                                .get("quality")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("source")
+                                .to_string(),
+                            frame_rate: q
+                                .get("frameRate")
+                                .and_then(|v| v.as_f64())
+                                .unwrap_or(30.0),
+                            playback_url,
+                        });
+                    }
+                }
+
+                if qualities.is_empty() {
+                    continue;
+                }
+
+                clips.push(ClipItem {
+                    id: node
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(slug)
+                        .to_string(),
+                    slug: slug.to_string(),
+                    title: node
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Untitled Clip")
+                        .to_string(),
+                    duration_seconds: node
+                        .get("durationSeconds")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0),
+                    view_count: node.get("viewCount").and_then(|v| v.as_u64()).unwrap_or(0),
+                    created_at: node
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    thumbnail_url: node
+                        .get("thumbnailURL")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()),
+                    curator_name: node
+                        .pointer("/curator/displayName")
+                        .or_else(|| node.pointer("/curator/login"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Viewer")
+                        .to_string(),
+                    game_name: node
+                        .pointer("/game/displayName")
+                        .or_else(|| node.pointer("/game/name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Just Chatting")
+                        .to_string(),
+                    qualities,
+                });
+            }
+        }
+
+        Ok(ChannelArchiveResponse {
+            login: clean,
+            vods,
+            clips,
+        })
+    }
+
+    /// Fetches a clean, ad-free CloudFront HLS master playlist for a Twitch VOD.
+    pub async fn fetch_vod_master_playlist(
+        &self,
+        manifest: &AdblockManifest,
+        vod_id: &str,
+        oauth_token: Option<&str>,
+    ) -> Result<String> {
+        let clean_id = vod_id.trim();
+        if clean_id.is_empty() || !clean_id.chars().all(|c| c.is_ascii_digit()) {
+            return Err(anyhow!("invalid Twitch VOD id '{}'", vod_id));
+        }
+
+        let body = json!({
+            "query": r#"query($id: ID!) {
+                videoPlaybackAccessToken(
+                    id: $id,
+                    params: {
+                        platform: "web",
+                        playerBackend: "mediaplayer",
+                        playerType: "site"
+                    }
+                ) {
+                    value
+                    signature
+                }
+            }"#,
+            "variables": { "id": clean_id }
+        });
+
+        let data = self
+            .post_gql(
+                &manifest.gql.endpoint,
+                &manifest.gql.client_id,
+                oauth_token,
+                &body,
+            )
+            .await?;
+
+        let tok = data
+            .pointer("/data/videoPlaybackAccessToken")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| anyhow!("Twitch returned no VOD playback token for '{}'", clean_id))?;
+
+        let value = tok
+            .get("value")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing VOD playback token value"))?;
+        let signature = tok
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow!("missing VOD playback token signature"))?;
+
+        let p_rand: u32 = rand::thread_rng().gen_range(1_000_000..9_999_999);
+        let mut url = url::Url::parse(&format!("https://usher.ttvnw.net/vod/{}.m3u8", clean_id))?;
+        url.query_pairs_mut()
+            .append_pair("allow_source", "true")
+            .append_pair("allow_audio_only", "true")
+            .append_pair("nauthsig", signature)
+            .append_pair("nauth", value)
+            .append_pair("p", &p_rand.to_string())
+            .append_pair("player_backend", "mediaplayer")
+            .append_pair("playlist_include_framerate", "true");
+
+        let resp = self
+            .http
+            .get(url)
+            .header("Accept", "application/x-mpegURL, application/vnd.apple.mpegurl, */*")
+            .send()
+            .await
+            .context("failed to contact Twitch Usher VOD endpoint")?;
+
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            return Err(anyhow!(
+                "Twitch VOD playlist unavailable (HTTP {} — may be subscriber-only or deleted)",
+                status
+            ));
+        }
+        Ok(text)
+    }
+
+    /// Fetches recent IRCv3 chat history from the public `recent-messages.robotty.de`
+    /// mirror so joining any channel immediately populates recent conversation context.
+    pub async fn fetch_recent_messages(&self, channel: &str, limit: usize) -> Vec<String> {
+        let clean = channel.trim().to_lowercase();
+        if clean.is_empty() {
+            return vec![];
+        }
+        let clamped = limit.clamp(1, 100);
+        let url = format!(
+            "https://recent-messages.robotty.de/api/v2/recent-messages/{}?limit={}",
+            clean, clamped
+        );
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(4))
+            .send()
+            .await
+        else {
+            return vec![];
+        };
+        if !resp.status().is_success() {
+            return vec![];
+        }
+        let Ok(val) = resp.json::<Value>().await else {
+            return vec![];
+        };
+        val.get("messages")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.as_str().map(|s| s.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub async fn fetch_text_url(&self, url: &str) -> Result<String> {

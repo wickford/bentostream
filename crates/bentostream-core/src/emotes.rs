@@ -9,6 +9,7 @@ use tokio::sync::RwLock;
 use crate::models::{EmoteBundle, EmoteCounts, EmoteItem};
 
 const CACHE_TTL: Duration = Duration::from_secs(600);
+const GLOBAL_CACHE_TTL: Duration = Duration::from_secs(1800);
 
 #[derive(Debug, Clone)]
 struct CachedBundle {
@@ -17,9 +18,18 @@ struct CachedBundle {
 }
 
 #[derive(Debug, Clone)]
+struct CachedGlobals {
+    ffz: Vec<EmoteItem>,
+    bttv: Vec<EmoteItem>,
+    seven_tv: Vec<EmoteItem>,
+    fetched_at: Instant,
+}
+
+#[derive(Debug, Clone)]
 pub struct EmoteService {
     http: Client,
     cache: Arc<RwLock<HashMap<String, CachedBundle>>>,
+    global_cache: Arc<RwLock<Option<CachedGlobals>>>,
 }
 
 impl EmoteService {
@@ -27,11 +37,39 @@ impl EmoteService {
         Self {
             http,
             cache: Arc::new(RwLock::new(HashMap::new())),
+            global_cache: Arc::new(RwLock::new(None)),
         }
     }
 
+    async fn fetch_global_sets(&self) -> (Vec<EmoteItem>, Vec<EmoteItem>, Vec<EmoteItem>) {
+        {
+            let guard = self.global_cache.read().await;
+            if let Some(ref g) = *guard {
+                if g.fetched_at.elapsed() < GLOBAL_CACHE_TTL {
+                    return (g.ffz.clone(), g.bttv.clone(), g.seven_tv.clone());
+                }
+            }
+        }
+
+        let (st_global, bttv_global, ffz_global) = tokio::join!(
+            self.fetch_7tv_global(),
+            self.fetch_bttv_global(),
+            self.fetch_ffz_global(),
+        );
+
+        let mut guard = self.global_cache.write().await;
+        *guard = Some(CachedGlobals {
+            ffz: ffz_global.clone(),
+            bttv: bttv_global.clone(),
+            seven_tv: st_global.clone(),
+            fetched_at: Instant::now(),
+        });
+
+        (ffz_global, bttv_global, st_global)
+    }
+
     /// Aggregates 7TV, BetterTTV, and FrankerFaceZ global + channel emotes with
-    /// in-memory caching so chat rendering stays instant and free of CORS issues.
+    /// split global/channel in-memory caching so chat switches stay instant.
     pub async fn fetch_channel_emotes(&self, channel_id: &str) -> EmoteBundle {
         let key = channel_id.trim().to_string();
         {
@@ -43,12 +81,10 @@ impl EmoteService {
             }
         }
 
-        let (st_global, st_chan, bttv_global, bttv_chan, ffz_global, ffz_chan) = tokio::join!(
-            self.fetch_7tv_global(),
+        let ((ffz_global, bttv_global, st_global), st_chan, bttv_chan, ffz_chan) = tokio::join!(
+            self.fetch_global_sets(),
             self.fetch_7tv_channel(&key),
-            self.fetch_bttv_global(),
             self.fetch_bttv_channel(&key),
-            self.fetch_ffz_global(),
             self.fetch_ffz_channel(&key),
         );
 

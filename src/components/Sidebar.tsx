@@ -21,6 +21,7 @@ import {
   Trash2,
   UserCheck,
   UserCircle,
+  Users,
   X,
 } from "lucide-react";
 import type {
@@ -30,7 +31,7 @@ import type {
   FolderStore,
   PublicAuthSession,
 } from "../types";
-import { folderColorHex, formatViewers, strategyLabel } from "../utils/format";
+import { folderColorHex, formatUptime, formatViewers, strategyLabel } from "../utils/format";
 
 interface SidebarProps {
   collapsed: boolean;
@@ -39,6 +40,7 @@ interface SidebarProps {
   channelMap: Record<string, ChannelStatus>;
   activeChannels: string[];
   focusedChannel: string | null;
+  archiveChannel?: string | null;
   showingDiscover: boolean;
   refreshing: boolean;
   authSession: PublicAuthSession | null;
@@ -80,6 +82,12 @@ interface MoveMenuState {
   y: number;
 }
 
+interface HoverPreviewState {
+  login: string;
+  top: number;
+  left: number;
+}
+
 const DRAG_THRESHOLD_PX = 6;
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -89,6 +97,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
   channelMap,
   activeChannels,
   focusedChannel,
+  archiveChannel = null,
   showingDiscover,
   refreshing,
   authSession,
@@ -114,14 +123,36 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const [dragState, setDragState] = useState<PointerDragState | null>(null);
   const [dragOverTarget, setDragOverTarget] = useState<string | null>(null);
   const [moveMenu, setMoveMenu] = useState<MoveMenuState | null>(null);
+  const [hoverPreview, setHoverPreview] = useState<HoverPreviewState | null>(null);
 
   const folderScrollRef = useRef<HTMLDivElement | null>(null);
   const dragStateRef = useRef<PointerDragState | null>(null);
   const dragOverRef = useRef<string | null>(null);
   const suppressClickUntilRef = useRef<number>(0);
+  const hoverTimerRef = useRef<number | null>(null);
 
   dragStateRef.current = dragState;
   dragOverRef.current = dragOverTarget;
+
+  const clearHoverPreview = () => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+    setHoverPreview(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (collapsed || dragState?.active || moveMenu) {
+      clearHoverPreview();
+    }
+  }, [collapsed, dragState?.active, moveMenu]);
 
   const allTrackedLogins = useMemo(() => {
     const set = new Set<string>();
@@ -346,8 +377,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
               <button
                 key={login}
                 className="avatar-wrap"
+                onMouseDown={(e) => {
+                  if (e.button === 1) e.preventDefault();
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    onAddToMultiView(login);
+                  }
+                }}
                 onClick={() => onSelectChannel(login)}
-                title={`${info?.display_name ?? login} — ${info?.stream?.game_name ?? "Live"}`}
+                title={`${info?.display_name ?? login} — ${info?.stream?.game_name ?? "Live"} (Middle-click for Bento)`}
               >
                 {info?.profile_image_url ? (
                   <img
@@ -376,10 +416,27 @@ export const Sidebar: React.FC<SidebarProps> = ({
     );
   }
 
+  const scheduleHoverPreview = (e: React.MouseEvent<HTMLDivElement>, login: string) => {
+    if (dragStateRef.current?.active || moveMenu) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const cardW = 296;
+    const cardH = 248;
+    const left = Math.min(rect.right + 10, window.innerWidth - cardW - 12);
+    const top = Math.max(12, Math.min(rect.top - 12, window.innerHeight - cardH - 12));
+    if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
+    hoverTimerRef.current = window.setTimeout(() => {
+      if (!dragStateRef.current?.active) {
+        setHoverPreview({ login, top, left });
+      }
+    }, 260);
+  };
+
   const renderChannelRow = (login: string, sourceFolderId: string | null) => {
     const info = channelMap[login];
     const isLive = Boolean(info?.is_live);
-    const isFocused = focusedChannel === login && !showingDiscover;
+    const isFocused =
+      (!showingDiscover && archiveChannel === login) ||
+      (!showingDiscover && !archiveChannel && focusedChannel === login);
     const inMulti = activeChannels.includes(login);
     const isDraggingThis = Boolean(dragState?.active && dragState.login === login);
 
@@ -389,19 +446,47 @@ export const Sidebar: React.FC<SidebarProps> = ({
         className={`channel-row ${isFocused ? "active" : ""} ${!isLive ? "offline" : ""} ${
           isDraggingThis ? "dragging-source" : ""
         }`}
-        onPointerDown={(e) => startChannelPointerDrag(e, login, sourceFolderId)}
+        onPointerDown={(e) => {
+          clearHoverPreview();
+          startChannelPointerDrag(e, login, sourceFolderId);
+        }}
+        onMouseDown={(e) => {
+          if (e.button === 1) e.preventDefault();
+        }}
+        onAuxClick={(e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            e.stopPropagation();
+            clearHoverPreview();
+            if (isLive) {
+              onAddToMultiView(login);
+            } else {
+              onSelectChannel(login);
+            }
+          }
+        }}
+        onMouseEnter={(e) => {
+          if (isLive && info?.stream) {
+            scheduleHoverPreview(e, login);
+          } else {
+            clearHoverPreview();
+          }
+        }}
+        onMouseLeave={clearHoverPreview}
         onContextMenu={(e) => {
           e.preventDefault();
+          clearHoverPreview();
           openMoveMenuAt(login, sourceFolderId, e.clientX, e.clientY);
         }}
         onClick={() => {
           if (Date.now() < suppressClickUntilRef.current) return;
+          clearHoverPreview();
           onSelectChannel(login);
         }}
         title={
-          isLive && info?.stream
-            ? `${info.display_name} • ${info.stream.game_name}\n${info.stream.title}\n(Drag or right-click to move to folder)`
-            : `${info?.display_name ?? login} (Offline) — drag or right-click to move to folder`
+          isLive
+            ? undefined
+            : `${info?.display_name ?? login} (Offline) — click for VODs, Clips & offline chat · drag or right-click to move`
         }
       >
         <div className="avatar-wrap">
@@ -426,7 +511,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
           <span className="channel-game">
-            {isLive ? info?.stream?.game_name ?? "Live" : "Offline"}
+            {isLive ? info?.stream?.game_name ?? "Live" : "Offline · VODs & Chat"}
           </span>
         </div>
 
@@ -435,6 +520,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             className="icon-btn"
             style={{ width: 22, height: 22 }}
             onClick={(e) => {
+              clearHoverPreview();
               const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
               openMoveMenuAt(login, sourceFolderId, rect.right + 4, rect.top);
             }}
@@ -446,8 +532,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <button
               className={`icon-btn ${inMulti ? "active" : ""}`}
               style={{ width: 22, height: 22 }}
-              onClick={() => onAddToMultiView(login)}
-              title={inMulti ? "In Bento grid" : "Add to Bento multi-view"}
+              onClick={() => {
+                clearHoverPreview();
+                onAddToMultiView(login);
+              }}
+              title={inMulti ? "In Bento grid" : "Add to Bento multi-view (or middle-click)"}
             >
               <LayoutGrid size={12} />
             </button>
@@ -455,7 +544,10 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <button
             className="icon-btn"
             style={{ width: 22, height: 22 }}
-            onClick={() => onRemoveChannel(login)}
+            onClick={() => {
+              clearHoverPreview();
+              onRemoveChannel(login);
+            }}
             title="Remove channel"
           >
             <X size={12} />
@@ -546,7 +638,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </div>
       </div>
 
-      <div ref={folderScrollRef} className="folder-scroll">
+      <div ref={folderScrollRef} className="folder-scroll" onScroll={clearHoverPreview}>
         {folderStore.folders.map((folder) => {
           const visible = sortChannels(folder.channels);
           const liveInFolder = folder.channels.filter((l) => channelMap[l]?.is_live).length;
@@ -762,6 +854,61 @@ export const Sidebar: React.FC<SidebarProps> = ({
           </button>
         </div>
       )}
+
+      {/* Live stream hover preview card */}
+      {hoverPreview &&
+        !dragState?.active &&
+        !moveMenu &&
+        (() => {
+          const info = channelMap[hoverPreview.login];
+          if (!info?.is_live || !info.stream) return null;
+          return (
+            <div
+              className="sidebar-hover-preview"
+              style={{ left: hoverPreview.left, top: hoverPreview.top }}
+              aria-hidden="true"
+            >
+              <div className="hover-preview-thumb-wrap">
+                {info.stream.preview_image_url ? (
+                  <img
+                    className="hover-preview-thumb"
+                    src={info.stream.preview_image_url}
+                    alt=""
+                  />
+                ) : (
+                  <div className="hover-preview-thumb-fallback" />
+                )}
+                <span className="thumb-badge-live">LIVE</span>
+                <span className="thumb-badge-viewers">
+                  <Users size={10} style={{ marginRight: 3, verticalAlign: "middle" }} />
+                  {formatViewers(info.stream.viewers_count)}
+                </span>
+                {info.stream.started_at && (
+                  <span className="hover-preview-uptime mono">
+                    {formatUptime(info.stream.started_at)}
+                  </span>
+                )}
+              </div>
+              <div className="hover-preview-body">
+                <div className="hover-preview-head">
+                  {info.profile_image_url ? (
+                    <img className="hover-preview-avatar" src={info.profile_image_url} alt="" />
+                  ) : (
+                    <span className="drag-ghost-avatar-fallback">{info.login[0]}</span>
+                  )}
+                  <div className="hover-preview-id">
+                    <div className="hover-preview-name">{info.display_name}</div>
+                    <div className="hover-preview-game">{info.stream.game_name}</div>
+                  </div>
+                </div>
+                <div className="hover-preview-title">{info.stream.title}</div>
+                <div className="hover-preview-hint">
+                  Click to watch · Middle-click for Bento · Drag to folder
+                </div>
+              </div>
+            </div>
+          );
+        })()}
     </aside>
   );
 };

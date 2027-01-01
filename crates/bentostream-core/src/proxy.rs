@@ -200,6 +200,8 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/twitch/search", get(search_channels_handler))
         .route("/api/twitch/emotes/{channel_id}", get(channel_emotes_handler))
         .route("/api/twitch/channel-points/{login}", get(channel_points_handler))
+        .route("/api/twitch/archive/{login}", get(channel_archive_handler))
+        .route("/api/twitch/recent-messages/{channel}", get(recent_messages_handler))
         // Watch Streak & Channel Points Watch-Time Tracking
         .route("/api/watch/heartbeat", post(watch_heartbeat_handler))
         .route("/api/watch/status", get(watch_status_handler))
@@ -219,7 +221,8 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/adblock/route-a-script", get(route_a_script_handler))
         // Phase 0 Feasibility Diagnostics
         .route("/api/diagnostics/probe/{channel}", get(diagnostics_probe_handler))
-        // Local Ad-Filtering HLS Proxy
+        // Local Ad-Filtering HLS Proxy (Live + VOD)
+        .route("/api/hls/vod/{vod_id}/master.m3u8", get(hls_vod_master_handler))
         .route("/api/hls/{channel}/master.m3u8", get(hls_master_handler))
         .route("/api/hls/media", get(hls_media_handler))
         .with_state(state)
@@ -624,6 +627,70 @@ async fn channel_points_handler(
     let manifest = state.adblock.active_manifest().await;
     match state.gql.fetch_channel_points_info(&manifest, &clean).await {
         Ok(info) => Json(info).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct ArchiveQuery {
+    period: Option<String>,
+}
+
+async fn channel_archive_handler(
+    State(state): State<AppState>,
+    Path(login): Path<String>,
+    Query(q): Query<ArchiveQuery>,
+) -> Response {
+    let clean = normalize_login(&login);
+    if clean.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Channel login cannot be empty");
+    }
+    let manifest = state.adblock.active_manifest().await;
+    let period = q.period.as_deref().unwrap_or("LAST_WEEK");
+    match state.gql.fetch_channel_archive(&manifest, &clean, period).await {
+        Ok(archive) => Json(archive).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct RecentMessagesQuery {
+    limit: Option<usize>,
+}
+
+async fn recent_messages_handler(
+    State(state): State<AppState>,
+    Path(channel): Path<String>,
+    Query(q): Query<RecentMessagesQuery>,
+) -> Json<crate::models::RecentMessagesResponse> {
+    let clean = normalize_login(&channel);
+    let messages = state
+        .gql
+        .fetch_recent_messages(&clean, q.limit.unwrap_or(50))
+        .await;
+    Json(crate::models::RecentMessagesResponse {
+        channel: clean,
+        messages,
+    })
+}
+
+async fn hls_vod_master_handler(
+    State(state): State<AppState>,
+    Path(vod_id): Path<String>,
+) -> Response {
+    let manifest = state.adblock.active_manifest().await;
+    let oauth_token = state
+        .auth
+        .read()
+        .await
+        .as_ref()
+        .map(|s| s.access_token.clone());
+    match state
+        .gql
+        .fetch_vod_master_playlist(&manifest, &vod_id, oauth_token.as_deref())
+        .await
+    {
+        Ok(m3u8) => m3u8_response(m3u8),
         Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
     }
 }

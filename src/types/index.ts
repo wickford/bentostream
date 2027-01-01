@@ -49,6 +49,10 @@ export interface AppSettings {
   custom_proxies: ExternalProxyConfig[];
   watch_streak_tracking: boolean;
   auto_sync_rewards_panel: boolean;
+  bento_layout: "grid" | "spotlight" | string;
+  auto_downgrade_unfocused: boolean;
+  audio_follows_focus: boolean;
+  chat_backfill_enabled: boolean;
 }
 
 export interface PublicAuthSession {
@@ -300,4 +304,46 @@ export interface AuthConfig {
   has_bundled_client_id: boolean;
   has_custom_client_id: boolean;
   one_click_ready: boolean;
+}
+
+export type ClipPeriod = "LAST_DAY" | "LAST_WEEK" | "LAST_MONTH" | "ALL_TIME";
+
+export interface VodItem {
+  id: string;
+  title: string;
+  length_seconds: number;
+  view_count: number;
+  published_at: string;
+  thumbnail_url: string | null;
+  game_name: string;
+}
+
+export interface ClipQuality {
+  quality: string;
+  frame_rate: number;
+  playback_url: string;
+}
+
+export interface ClipItem {
+  id: string;
+  slug: string;
+  title: string;
+  duration_seconds: number;
+  view_count: number;
+  created_at: string;
+  thumbnail_url: string | null;
+  curator_name: string;
+  game_name: string;
+  qualities: ClipQuality[];
+}
+
+export interface ChannelArchiveResponse {
+  login: string;
+  vods: VodItem[];
+  clips: ClipItem[];
+}
+
+export interface RecentMessagesResponse {
+  channel: string;
+  messages: string[];
 }

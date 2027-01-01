@@ -12,6 +12,7 @@ import {
   PictureInPicture2,
   Play,
   RefreshCw,
+  Star,
   Tv2,
   Volume2,
   VolumeX,
@@ -36,12 +37,16 @@ interface HlsPlayerProps {
   isFocused: boolean;
   multiCount: number;
   theaterMode: boolean;
+  autoDowngradeUnfocused?: boolean;
+  audioFollowsFocus?: boolean;
+  isSpotlightMode?: boolean;
   isDragging?: boolean;
   isDropTarget?: boolean;
   dragSourceName?: string | null;
   onFocus: () => void;
   onClose?: () => void;
   onToggleTheater: () => void;
+  onPromoteSpotlight?: () => void;
   onStartTileDrag?: (e: React.PointerEvent) => void;
   onMoveSlot?: (delta: -1 | 1) => void;
   onTelemetry?: (info: { resolution: string; codec: string; latencySec: number | null }) => void;
@@ -55,12 +60,16 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   isFocused,
   multiCount,
   theaterMode,
+  autoDowngradeUnfocused = true,
+  audioFollowsFocus = true,
+  isSpotlightMode = false,
   isDragging = false,
   isDropTarget = false,
   dragSourceName = null,
   onFocus,
   onClose,
   onToggleTheater,
+  onPromoteSpotlight,
   onStartTileDrag,
   onMoveSlot,
   onTelemetry,
@@ -68,6 +77,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
 
   const [status, setStatus] = useState<"loading" | "playing" | "error">("loading");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -77,19 +87,115 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
   const [levels, setLevels] = useState<QualityLevel[]>([]);
   const [currentLevel, setCurrentLevel] = useState<number>(-1);
   const [audioOnly, setAudioOnly] = useState(false);
+  const [ecoCapped, setEcoCapped] = useState(false);
   const [latencySec, setLatencySec] = useState<number | null>(null);
   const [activeCodec, setActiveCodec] = useState<string>("");
   const [activeRes, setActiveRes] = useState<string>("");
   const [reloadNonce, setReloadNonce] = useState(0);
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [hudText, setHudText] = useState<string | null>(null);
 
-  // Sync mute state when switching multi-view focus
+  const volumeRef = useRef(volume);
+  const mutedRef = useRef(muted);
+  volumeRef.current = volume;
+  mutedRef.current = muted;
+
+  const flashHud = (label: string) => {
+    setHudText(label);
+    if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = window.setTimeout(() => setHudText(null), 900);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (hudTimerRef.current !== null) window.clearTimeout(hudTimerRef.current);
+    };
+  }, []);
+
+  // Sync mute & volume to underlying video element
   useEffect(() => {
     if (videoRef.current) {
       videoRef.current.muted = muted;
       videoRef.current.volume = volume;
     }
   }, [muted, volume]);
+
+  // Audio-follows-focus in Bento multi-view (without fighting manual clicks when focus doesn't change)
+  const prevAudioFocusRef = useRef({ isFocused, multiCount, audioFollowsFocus });
+  useEffect(() => {
+    const prev = prevAudioFocusRef.current;
+    prevAudioFocusRef.current = { isFocused, multiCount, audioFollowsFocus };
+
+    const focusChanged = prev.isFocused !== isFocused;
+    const enteredMulti = prev.multiCount <= 1 && multiCount > 1;
+    const exitedMulti = prev.multiCount > 1 && multiCount === 1;
+    const turnedOn = !prev.audioFollowsFocus && audioFollowsFocus;
+
+    if (multiCount > 1 && audioFollowsFocus && (focusChanged || enteredMulti || turnedOn)) {
+      setMuted(!isFocused);
+    } else if (exitedMulti && isFocused) {
+      setMuted(false);
+    }
+  }, [isFocused, multiCount, audioFollowsFocus]);
+
+  // Auto-480p resource saver for unfocused Bento tiles (respects manual user quality overrides)
+  useEffect(() => {
+    const hls = hlsRef.current;
+    if (!hls) return;
+
+    const shouldCap =
+      multiCount > 1 &&
+      autoDowngradeUnfocused &&
+      !isFocused &&
+      currentLevel === -1 &&
+      !audioOnly &&
+      levels.length > 0;
+
+    if (shouldCap) {
+      const eligible = levels.filter((l) => l.height > 0 && l.height <= 480);
+      const target = [...eligible].sort(
+        (a, b) => b.height - a.height || b.bitrate - a.bitrate
+      )[0];
+      if (target) {
+        const isAscending =
+          levels.length < 2 || levels[levels.length - 1].bitrate >= levels[0].bitrate;
+        if (isAscending) {
+          hls.autoLevelCapping = target.index;
+          hls.currentLevel = -1;
+        } else {
+          hls.autoLevelCapping = -1;
+          hls.nextLevel = target.index;
+        }
+        setEcoCapped(true);
+        return;
+      }
+    }
+
+    hls.autoLevelCapping = -1;
+    if (currentLevel === -1 && !audioOnly) {
+      hls.currentLevel = -1;
+    }
+    setEcoCapped(false);
+  }, [multiCount, autoDowngradeUnfocused, isFocused, currentLevel, audioOnly, levels]);
+
+  // Non-passive scroll-wheel volume control directly on video tile
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".bento-select-menu")) return;
+      e.preventDefault();
+      const step = e.deltaY < 0 ? 0.05 : -0.05;
+      const baseVol = mutedRef.current ? 0 : volumeRef.current;
+      const nextVol = Math.max(0, Math.min(1, Math.round((baseVol + step) * 100) / 100));
+      setVolume(nextVol);
+      setMuted(nextVol === 0);
+      flashHud(nextVol === 0 ? "Muted" : `Volume ${Math.round(nextVol * 100)}%`);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -100,6 +206,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
     setErrorMsg(null);
     setLevels([]);
     setCurrentLevel(-1);
+    setEcoCapped(false);
 
     const destroyExisting = () => {
       if (hlsRef.current) {
@@ -301,15 +408,33 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
     }
   };
 
+  const handleAuxClick = (e: React.MouseEvent) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      e.stopPropagation();
+      const next = !mutedRef.current;
+      setMuted(next);
+      flashHud(next ? "Muted" : `Volume ${Math.round(volumeRef.current * 100)}%`);
+    }
+  };
+
+  const isSpotlightPrimary = isSpotlightMode && multiCount > 1 && slotIndex === 0;
+
   return (
     <div
       ref={containerRef}
       data-bento-slot-channel={channel}
       style={{ order: slotIndex }}
       className={`hls-player-card ${isFocused ? "focused" : ""} ${
-        paused || qualityMenuOpen ? "controls-visible" : ""
-      } ${isDragging ? "tile-dragging" : ""} ${isDropTarget ? "tile-drop-target" : ""}`}
+        isSpotlightPrimary ? "spotlight-primary" : ""
+      } ${paused || qualityMenuOpen ? "controls-visible" : ""} ${
+        isDragging ? "tile-dragging" : ""
+      } ${isDropTarget ? "tile-drop-target" : ""}`}
       onClick={onFocus}
+      onMouseDown={(e) => {
+        if (e.button === 1) e.preventDefault();
+      }}
+      onAuxClick={handleAuxClick}
     >
       <video
         ref={videoRef}
@@ -319,6 +444,8 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
         onPause={() => setPaused(true)}
         onDoubleClick={toggleFullscreen}
       />
+
+      {hudText && <div className="player-volume-hud">{hudText}</div>}
 
       {isDropTarget && (
         <div className="tile-swap-overlay">
@@ -409,9 +536,32 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
               {activeCodec ? ` · ${activeCodec}` : ""}
             </span>
           )}
+          {ecoCapped && (
+            <span
+              className="meta-chip matcha mono tile-res-chip"
+              style={{ background: "rgba(18,21,25,0.86)" }}
+              title="Unfocused tile auto-capped ≤ 480p to save CPU & bandwidth. Click tile to restore full Auto."
+            >
+              Eco ≤480p
+            </span>
+          )}
         </div>
 
         <div className="player-ctrl-group player-ctrl-group--right">
+          {isSpotlightMode && multiCount > 1 && slotIndex > 0 && onPromoteSpotlight && (
+            <button
+              type="button"
+              className="player-btn"
+              onClick={(e) => {
+                e.stopPropagation();
+                onPromoteSpotlight();
+              }}
+              title="Make this the large Spotlight stream"
+            >
+              <Star size={12} color="var(--accent-amber)" />
+              <span className="tile-refresh-label">Spotlight</span>
+            </button>
+          )}
           {multiCount > 1 && onMoveSlot && (
             <div className="tile-nudge-group" onClick={(e) => e.stopPropagation()}>
               <button
@@ -458,7 +608,7 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
           <button
             className="player-btn"
             onClick={() => setMuted((m) => !m)}
-            title={muted ? "Unmute" : "Mute"}
+            title={muted ? "Unmute (or middle-click video)" : "Mute (or middle-click video)"}
           >
             {muted || volume === 0 ? <VolumeX size={15} /> : <Volume2 size={15} />}
           </button>
@@ -488,7 +638,10 @@ export const HlsPlayer: React.FC<HlsPlayerProps> = ({
             onChange={(val) => handleQualityChange(Number(val))}
             onOpenChange={setQualityMenuOpen}
             options={[
-              { value: "-1", label: `Auto (${activeRes || "HLS"})` },
+              {
+                value: "-1",
+                label: ecoCapped ? `Eco (${activeRes || "≤480p"})` : `Auto (${activeRes || "HLS"})`,
+              },
               ...levels.map((lvl) => ({
                 value: String(lvl.index),
                 label: lvl.label,

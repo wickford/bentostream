@@ -94,6 +94,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_bento_layout() -> String {
+    "grid".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub active_strategy: StrategyKind,
@@ -108,6 +112,14 @@ pub struct AppSettings {
     pub watch_streak_tracking: bool,
     #[serde(default = "default_true")]
     pub auto_sync_rewards_panel: bool,
+    #[serde(default = "default_bento_layout")]
+    pub bento_layout: String,
+    #[serde(default = "default_true")]
+    pub auto_downgrade_unfocused: bool,
+    #[serde(default = "default_true")]
+    pub audio_follows_focus: bool,
+    #[serde(default = "default_true")]
+    pub chat_backfill_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -125,6 +137,10 @@ impl Default for AppSettings {
             custom_proxies: vec![],
             watch_streak_tracking: true,
             auto_sync_rewards_panel: true,
+            bento_layout: "grid".to_string(),
+            auto_downgrade_unfocused: true,
+            audio_follows_focus: true,
+            chat_backfill_enabled: true,
         }
     }
 }
@@ -430,4 +446,49 @@ pub struct HealthResponse {
     pub data_dir: String,
     pub active_strategy: StrategyKind,
     pub manifest_version: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VodItem {
+    pub id: String,
+    pub title: String,
+    pub length_seconds: u64,
+    pub view_count: u64,
+    pub published_at: String,
+    pub thumbnail_url: Option<String>,
+    pub game_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipQuality {
+    pub quality: String,
+    pub frame_rate: f64,
+    pub playback_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClipItem {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub duration_seconds: u64,
+    pub view_count: u64,
+    pub created_at: String,
+    pub thumbnail_url: Option<String>,
+    pub curator_name: String,
+    pub game_name: String,
+    pub qualities: Vec<ClipQuality>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelArchiveResponse {
+    pub login: String,
+    pub vods: Vec<VodItem>,
+    pub clips: Vec<ClipItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentMessagesResponse {
+    pub channel: String,
+    pub messages: Vec<String>,
 }
