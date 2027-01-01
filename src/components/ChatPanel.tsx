@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Coins,
   ExternalLink,
+  Flame,
+  Gift,
   MessageSquare,
   PanelRightClose,
   Send,
@@ -9,16 +12,27 @@ import {
 import { api } from "../api/client";
 import { tokenizeChatMessage } from "../api/emotes";
 import { TwitchIrcClient, type ChatMessage } from "../api/twitchChat";
-import type { EmoteBundle, EmoteItem, PublicAuthSession } from "../types";
+import type {
+  ChannelPointsInfo,
+  EmoteBundle,
+  EmoteItem,
+  PublicAuthSession,
+  WatchSessionStatus,
+} from "../types";
 
 interface ChatPanelProps {
   channel: string | null;
   channelId: string | null;
   authSession: PublicAuthSession | null;
   preferNativeChat: boolean;
+  channelPoints?: ChannelPointsInfo | null;
+  watchSession?: WatchSessionStatus | null;
+  watchTrackingEnabled?: boolean;
   onToggleChatMode: () => void;
   onCloseChat: () => void;
   onOpenAuth: () => void;
+  onOpenPointsDrawer?: () => void;
+  onOpenFirstPartyRewards?: () => void;
   onSessionUpdate?: (session: PublicAuthSession | null) => void;
 }
 
@@ -29,9 +43,14 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   channelId,
   authSession,
   preferNativeChat,
+  channelPoints,
+  watchSession,
+  watchTrackingEnabled = true,
   onToggleChatMode,
   onCloseChat,
   onOpenAuth,
+  onOpenPointsDrawer,
+  onOpenFirstPartyRewards,
   onSessionUpdate,
 }) => {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -57,6 +76,16 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     }
     return map;
   }, [emoteBundle]);
+
+  const rewardTitleMap = useMemo(() => {
+    const map = new Map<string, { title: string; cost: number }>();
+    if (channelPoints?.custom_rewards) {
+      for (const r of channelPoints.custom_rewards) {
+        map.set(r.id, { title: r.title, cost: r.cost });
+      }
+    }
+    return map;
+  }, [channelPoints]);
 
   // Load 7TV + BTTV + FFZ emotes whenever broadcaster changes
   useEffect(() => {
@@ -289,6 +318,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     typeof window !== "undefined" ? window.location.hostname || "localhost" : "localhost";
 
   const canSendChat = chatAuthMode === "auth" && Boolean(authSession && !authSession.needs_reauth);
+  const pointsName = channelPoints?.points_name || "Channel Points";
+  const activeRewardsCount =
+    channelPoints?.custom_rewards.filter((r) => r.is_enabled && !r.is_paused && r.is_in_stock)
+      .length ?? 0;
 
   return (
     <aside className="chat-rail" aria-label={`Chat for ${channel}`}>
@@ -305,11 +338,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             className="pill-btn"
             style={{ height: 24, fontSize: 11, padding: "0 7px" }}
             onClick={onToggleChatMode}
-            title="Switch between Native IRC Chat and Twitch Pop-out iframe"
+            title="Switch between Native IRC Chat and Twitch Embed iframe"
           >
             {preferNativeChat ? (
               <>
-                <ExternalLink size={11} /> Pop-out
+                <ExternalLink size={11} /> Embed
               </>
             ) : (
               <>
@@ -348,39 +381,70 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   </div>
                 );
               }
-              const segments = tokenizeChatMessage(msg.text, msg.emotesTag, emoteMap);
+              const segments = msg.text
+                ? tokenizeChatMessage(msg.text, msg.emotesTag, emoteMap)
+                : [];
+              const rewardMeta = msg.customRewardId
+                ? rewardTitleMap.get(msg.customRewardId)
+                : undefined;
+              const badgeTitle = rewardMeta
+                ? `${rewardMeta.title} · ${rewardMeta.cost.toLocaleString()} ${pointsName}`
+                : msg.highlightLabel;
+
               return (
-                <div key={msg.id} className="chat-msg">
-                  {msg.badges.slice(0, 3).map((badge) => (
-                    <span key={badge} className={`chat-badge ${badge}`}>
-                      {badge === "broadcaster"
-                        ? "LIVE"
-                        : badge === "moderator"
-                          ? "MOD"
-                          : badge === "subscriber"
-                            ? "SUB"
-                            : badge.slice(0, 3)}
-                    </span>
-                  ))}
-                  <span className="chat-author" style={{ color: msg.color }}>
-                    {msg.displayName}:
-                  </span>
-                  <span style={{ fontStyle: msg.isAction ? "italic" : "normal" }}>
-                    {segments.map((seg, i) =>
-                      seg.type === "text" ? (
-                        <React.Fragment key={i}>{seg.text}</React.Fragment>
+                <div
+                  key={msg.id}
+                  className={`chat-msg ${msg.highlight ? `highlighted hl-${msg.highlight}` : ""}`}
+                >
+                  {msg.highlight && (
+                    <div className="chat-highlight-banner">
+                      {msg.highlight === "watch-streak" ? (
+                        <Flame size={11} />
+                      ) : msg.highlight === "reward" ? (
+                        <Gift size={11} />
                       ) : (
-                        <img
-                          key={i}
-                          className="chat-emote"
-                          src={seg.url}
-                          alt={seg.code}
-                          title={`${seg.code} (${seg.provider})`}
-                          loading="lazy"
-                        />
-                      )
-                    )}
-                  </span>
+                        <Sparkles size={11} />
+                      )}
+                      <span>{badgeTitle || "Highlight"}</span>
+                    </div>
+                  )}
+                  {msg.systemSubtitle && (
+                    <div className="chat-highlight-subtitle">{msg.systemSubtitle}</div>
+                  )}
+                  {msg.text && (
+                    <div>
+                      {msg.badges.slice(0, 3).map((badge) => (
+                        <span key={badge} className={`chat-badge ${badge}`}>
+                          {badge === "broadcaster"
+                            ? "LIVE"
+                            : badge === "moderator"
+                              ? "MOD"
+                              : badge === "subscriber"
+                                ? "SUB"
+                                : badge.slice(0, 3)}
+                        </span>
+                      ))}
+                      <span className="chat-author" style={{ color: msg.color }}>
+                        {msg.displayName}:
+                      </span>
+                      <span style={{ fontStyle: msg.isAction ? "italic" : "normal" }}>
+                        {segments.map((seg, i) =>
+                          seg.type === "text" ? (
+                            <React.Fragment key={i}>{seg.text}</React.Fragment>
+                          ) : (
+                            <img
+                              key={i}
+                              className="chat-emote"
+                              src={seg.url}
+                              alt={seg.code}
+                              title={`${seg.code} (${seg.provider})`}
+                              loading="lazy"
+                            />
+                          )
+                        )}
+                      </span>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -398,6 +462,58 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                 Chat paused — resume
               </button>
             )}
+          </div>
+
+          <div className="chat-points-bar">
+            <button
+              id="btn-chat-points-drawer"
+              className="chat-points-trigger"
+              onClick={onOpenPointsDrawer}
+              title={`Open Watch Streak tracker & ${pointsName} rewards catalog`}
+            >
+              {channelPoints?.image_url ? (
+                <img
+                  className="chat-points-icon"
+                  src={channelPoints.image_url}
+                  alt=""
+                />
+              ) : (
+                <Coins size={13} color="var(--accent-amber)" />
+              )}
+              <span className="chat-points-label">
+                {pointsName}
+                {activeRewardsCount > 0 ? ` (${activeRewardsCount})` : ""}
+              </span>
+              {watchSession ? (
+                <span
+                  className={`chat-streak-pill ${watchSession.streak_eligible ? "eligible" : ""}`}
+                >
+                  <Flame size={10} />
+                  {watchSession.minutes_watched}m{watchSession.streak_eligible ? " ✓" : "/10m"}
+                </span>
+              ) : watchTrackingEnabled && authSession && !authSession.needs_reauth ? (
+                <span className="chat-streak-pill">Tracking…</span>
+              ) : null}
+            </button>
+
+            <button
+              id="btn-open-first-party-rewards"
+              className={`chat-orb-btn ${watchSession?.orb_due ? "orb-due" : ""}`}
+              onClick={onOpenFirstPartyRewards}
+              title="Open docked first-party Twitch panel to claim +50 bonus orbs, redeem rewards, and share Watch Streaks"
+            >
+              {watchSession?.orb_due ? (
+                <>
+                  <span className="orb-pulse-dot" />
+                  +50 Orb
+                </>
+              ) : (
+                <>
+                  <Gift size={12} />
+                  Orbs &amp; Redeem
+                </>
+              )}
+            </button>
           </div>
 
           <div className="chat-composer">
@@ -440,11 +556,26 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           </div>
         </>
       ) : (
-        <iframe
-          className="chat-iframe"
-          title={`Twitch Popout Chat — ${channel}`}
-          src={`https://www.twitch.tv/embed/${encodeURIComponent(channel)}/chat?darkpopout&parent=${encodeURIComponent(parentHost)}&parent=tauri.localhost&parent=localhost&parent=127.0.0.1`}
-        />
+        <>
+          <div className="chat-points-bar">
+            <span style={{ fontSize: 11, color: "var(--ink-secondary)" }}>
+              Need +50 bonus orbs or rewards?
+            </span>
+            <button
+              className="chat-orb-btn"
+              onClick={onOpenFirstPartyRewards}
+              title="Open first-party twitch.tv popout window with full cookies & bonus orbs"
+            >
+              <Gift size={12} />
+              First-Party Panel
+            </button>
+          </div>
+          <iframe
+            className="chat-iframe"
+            title={`Twitch Embed Chat — ${channel}`}
+            src={`https://www.twitch.tv/embed/${encodeURIComponent(channel)}/chat?darkpopout&parent=${encodeURIComponent(parentHost)}&parent=tauri.localhost&parent=localhost&parent=127.0.0.1`}
+          />
+        </>
       )}
     </aside>
   );

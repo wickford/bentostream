@@ -23,7 +23,7 @@ use crate::adblock::AdblockEngine;
 use crate::emotes::EmoteService;
 use crate::models::{
     AppSettings, AuthSession, DeviceAuthPollResult, Folder, FolderStore, HealthResponse,
-    PublicAuthSession,
+    PublicAuthSession, WatchHeartbeatChannelReq,
 };
 use crate::storage::{
     import_folders_json, move_channel, normalize_folder_store, normalize_login, remove_channel,
@@ -31,6 +31,7 @@ use crate::storage::{
 };
 use crate::twitch_gql::TwitchGqlClient;
 use crate::twitch_oauth::{PollOutcome, TwitchOAuthClient};
+use crate::watch_tracker::WatchTracker;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,6 +43,7 @@ pub struct AppState {
     pub oauth: TwitchOAuthClient,
     pub adblock: AdblockEngine,
     pub emotes: EmoteService,
+    pub watch_tracker: WatchTracker,
     pub proxy_port: Arc<RwLock<u16>>,
 }
 
@@ -53,6 +55,7 @@ impl AppState {
         let gql = TwitchGqlClient::new()?;
         let oauth = TwitchOAuthClient::new(gql.http().clone());
         let emotes = EmoteService::new(gql.http().clone());
+        let watch_tracker = WatchTracker::new(gql.http().clone());
         let manifest_mgr = ManifestManager::load(
             storage.manifest_cache_path(),
             settings.remote_manifest_url.clone(),
@@ -68,6 +71,7 @@ impl AppState {
             oauth,
             adblock,
             emotes,
+            watch_tracker,
             proxy_port: Arc::new(RwLock::new(0)),
         })
     }
@@ -179,6 +183,11 @@ pub fn build_api_router(state: AppState, static_dist_dir: Option<PathBuf>) -> Ro
         .route("/api/twitch/channels", get(channels_status_handler))
         .route("/api/twitch/search", get(search_channels_handler))
         .route("/api/twitch/emotes/{channel_id}", get(channel_emotes_handler))
+        .route("/api/twitch/channel-points/{login}", get(channel_points_handler))
+        // Watch Streak & Channel Points Watch-Time Tracking
+        .route("/api/watch/heartbeat", post(watch_heartbeat_handler))
+        .route("/api/watch/status", get(watch_status_handler))
+        .route("/api/watch/orb-ack", post(watch_orb_ack_handler))
         // Twitch OAuth Device Code Flow
         .route("/api/auth/session", get(get_auth_session).delete(clear_auth_session))
         .route("/api/auth/irc-credentials", get(get_irc_credentials))
@@ -585,6 +594,70 @@ async fn channel_emotes_handler(
     Path(channel_id): Path<String>,
 ) -> Json<crate::models::EmoteBundle> {
     Json(state.emotes.fetch_channel_emotes(&channel_id).await)
+}
+
+async fn channel_points_handler(
+    State(state): State<AppState>,
+    Path(login): Path<String>,
+) -> Response {
+    let clean = normalize_login(&login);
+    if clean.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Channel login cannot be empty");
+    }
+    let manifest = state.adblock.active_manifest().await;
+    match state.gql.fetch_channel_points_info(&manifest, &clean).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => json_error(StatusCode::BAD_GATEWAY, e.to_string()),
+    }
+}
+
+// --- Watch Streak & Channel Points Watch-Time Tracking ---
+
+#[derive(Deserialize)]
+struct WatchHeartbeatReq {
+    channels: Vec<WatchHeartbeatChannelReq>,
+}
+
+async fn watch_heartbeat_handler(
+    State(state): State<AppState>,
+    Json(req): Json<WatchHeartbeatReq>,
+) -> Json<crate::models::WatchTrackerSnapshot> {
+    let enabled = state.settings.read().await.watch_streak_tracking;
+    let user_id = match state.ensure_valid_auth(false).await {
+        AuthCheck::Valid(s) => s.user_id,
+        AuthCheck::Expired(_) | AuthCheck::None => String::new(),
+    };
+    let snapshot = state
+        .watch_tracker
+        .record_heartbeat(&user_id, &req.channels, enabled)
+        .await;
+    Json(snapshot)
+}
+
+async fn watch_status_handler(
+    State(state): State<AppState>,
+) -> Json<crate::models::WatchTrackerSnapshot> {
+    let enabled = state.settings.read().await.watch_streak_tracking;
+    let authenticated = matches!(state.ensure_valid_auth(false).await, AuthCheck::Valid(_));
+    Json(state.watch_tracker.snapshot(enabled, authenticated).await)
+}
+
+#[derive(Deserialize)]
+struct OrbAckReq {
+    channel: String,
+}
+
+async fn watch_orb_ack_handler(
+    State(state): State<AppState>,
+    Json(req): Json<OrbAckReq>,
+) -> Json<crate::models::WatchTrackerSnapshot> {
+    state
+        .watch_tracker
+        .acknowledge_orb_claimed(&normalize_login(&req.channel))
+        .await;
+    let enabled = state.settings.read().await.watch_streak_tracking;
+    let authenticated = matches!(state.ensure_valid_auth(false).await, AuthCheck::Valid(_));
+    Json(state.watch_tracker.snapshot(enabled, authenticated).await)
 }
 
 // --- Twitch OAuth Device Code Flow ---
@@ -1010,6 +1083,7 @@ mod tests {
         // 3. Reject forbidden SSRF host on HLS media proxy
         let bad = URL_SAFE_NO_PAD.encode(b"http://169.254.169.254/latest/meta-data");
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri(format!("/api/hls/media?channel=test&u={}", bad))
@@ -1019,5 +1093,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 4. Watch tracker status & unauthenticated heartbeat return 200 cleanly
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/watch/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/watch/heartbeat")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"channels":[{"login":"caedrel","channel_id":"1","broadcast_id":"99"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
     }
 }

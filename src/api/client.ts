@@ -1,6 +1,7 @@
 import type {
   AdblockStatusResponse,
   AppSettings,
+  ChannelPointsInfo,
   ChannelStatus,
   DeviceAuthPollResult,
   DeviceAuthStart,
@@ -11,6 +12,8 @@ import type {
   ManifestStatus,
   PipelineProbeResult,
   PublicAuthSession,
+  WatchHeartbeatChannelReq,
+  WatchTrackerSnapshot,
 } from "../types";
 
 declare global {
@@ -106,6 +109,58 @@ export async function launchRouteASpike(
   });
 }
 
+/**
+ * Opens or focuses the docked first-party Twitch Rewards & Orbs panel directly on
+ * `https://www.twitch.tv/popout/<channel>/chat?darkpopout` so +50 bonus orbs, custom
+ * reward redemptions, predictions, and Watch Streak share buttons work natively.
+ */
+export async function openTwitchRewardsPanel(channel: string): Promise<string> {
+  const clean = channel.trim().toLowerCase();
+  if (!clean) throw new Error("Select a channel first.");
+  if (isTauriDesktop()) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke<string>("open_twitch_rewards_window", { channel: clean });
+  }
+  const url = `https://www.twitch.tv/popout/${encodeURIComponent(clean)}/chat?darkpopout`;
+  window.open(
+    url,
+    "bentostream-twitch-rewards",
+    "width=400,height=780,menubar=no,toolbar=no,location=yes,status=no"
+  );
+  return `Opened Twitch Rewards & Orbs popup for ${clean}`;
+}
+
+export async function syncTwitchRewardsPanel(channel: string): Promise<boolean> {
+  const clean = channel.trim().toLowerCase();
+  if (!clean || !isTauriDesktop()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("sync_twitch_rewards_channel", { channel: clean });
+  } catch {
+    return false;
+  }
+}
+
+export async function closeTwitchRewardsPanel(): Promise<void> {
+  if (!isTauriDesktop()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke<void>("close_twitch_rewards_window");
+  } catch {
+    // ignore
+  }
+}
+
+export async function isTwitchRewardsPanelOpen(): Promise<boolean> {
+  if (!isTauriDesktop()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("is_twitch_rewards_window_open");
+  } catch {
+    return false;
+  }
+}
+
 export const api = {
   health: () => request<HealthResponse>("/api/health"),
 
@@ -176,6 +231,23 @@ export const api = {
     request<ChannelStatus[]>(`/api/twitch/search?q=${encodeURIComponent(q)}`),
   getChannelEmotes: (channelId: string) =>
     request<EmoteBundle>(`/api/twitch/emotes/${encodeURIComponent(channelId)}`),
+  getChannelPoints: (login: string) =>
+    request<ChannelPointsInfo>(
+      `/api/twitch/channel-points/${encodeURIComponent(login.toLowerCase())}`
+    ),
+
+  // Watch Streak & Channel Points Watch-Time Tracking
+  sendWatchHeartbeat: (channels: WatchHeartbeatChannelReq[]) =>
+    request<WatchTrackerSnapshot>("/api/watch/heartbeat", {
+      method: "POST",
+      body: JSON.stringify({ channels }),
+    }),
+  getWatchStatus: () => request<WatchTrackerSnapshot>("/api/watch/status"),
+  ackWatchOrb: (channel: string) =>
+    request<WatchTrackerSnapshot>("/api/watch/orb-ack", {
+      method: "POST",
+      body: JSON.stringify({ channel }),
+    }),
 
   // OAuth Device Code Flow
   getAuthSession: () => request<PublicAuthSession | null>("/api/auth/session"),

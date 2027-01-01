@@ -11,9 +11,10 @@ BentoStream replaces cluttered browser tabs and flaky extensions with a single, 
 - **Dedicated Twitch Desktop App** — Lightweight native app (no heavy browser overhead) with a clean dark interface, live directory, instant channel search, quality picker, low-latency playback, Theater mode, Picture-in-Picture, and Audio-Only mode.
 - **Built-In Ad Blocker** — Blocks and bypasses Twitch video ads automatically out of the box. Ad-block rules live separately from the app binary and update automatically, so fixes roll out without needing to reinstall the app.
 - **Streamer Folders & Organization** — Sort followed channels into collapsible, color-coded folders. Organize streamers via drag-and-drop, right-click **Move to folder**, or the quick-assign menu. Folders are saved locally on your computer so clearing browser cookies will never wipe them.
-- **Multi-Stream Bento View** — Watch up to **4 live streams side-by-side** in an automatic grid layout and click any stream to switch chat and audio focus.
-- **Built-In Chat & Third-Party Emotes** — Native live chat with **7TV, BetterTTV, and FrankerFaceZ** emotes built right in, plus a one-click toggle to Twitch's pop-out chat whenever you want it.
-- **Zero Login Required (Optional Twitch Sync)** — Watch live streams, discover channels, organize folders, and read chat immediately without signing in. Connect your Twitch account whenever you want to import your followed channels and send chat messages.
+- **Multi-Stream Bento View** — Watch up to **4 live streams side-by-side** in an automatic grid layout, drag to reorder stream tiles, and click any stream to switch chat and audio focus.
+- **Built-In Chat & Third-Party Emotes** — Native live chat with **7TV, BetterTTV, and FrankerFaceZ** emotes, Watch Streak milestone callouts, and Channel Points redemption cards built right in.
+- **First-Party Watch Streaks, Bonus Orbs & Channel Points** — Sends official Twitch watch-time heartbeats (up to Twitch's 2-channel concurrency limit) so you keep earning Watch Streaks and passive Channel Points while watching ad-free, shows each streamer's live rewards catalog, and includes an auto-syncing docked first-party Twitch panel for clicking **+50 bonus orbs**, redeeming custom rewards, voting in predictions, and sharing Watch Streak milestones.
+- **Zero Login Required (Optional Twitch Sync)** — Watch live streams, discover channels, organize folders, and read chat immediately without signing in. Connect your Twitch account whenever you want to import your followed channels, track Watch Streaks, and send chat messages.
 
 ---
 

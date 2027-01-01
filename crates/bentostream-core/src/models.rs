@@ -90,6 +90,10 @@ pub struct ExternalProxyConfig {
     pub priority: u32,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub active_strategy: StrategyKind,
@@ -100,6 +104,10 @@ pub struct AppSettings {
     pub prefer_native_chat: bool,
     pub route_a_inject_script: bool,
     pub custom_proxies: Vec<ExternalProxyConfig>,
+    #[serde(default = "default_true")]
+    pub watch_streak_tracking: bool,
+    #[serde(default = "default_true")]
+    pub auto_sync_rewards_panel: bool,
 }
 
 impl Default for AppSettings {
@@ -115,6 +123,8 @@ impl Default for AppSettings {
             prefer_native_chat: true,
             route_a_inject_script: true,
             custom_proxies: vec![],
+            watch_streak_tracking: true,
+            auto_sync_rewards_panel: true,
         }
     }
 }
@@ -254,6 +264,8 @@ pub struct LiveStreamInfo {
     pub viewers_count: u64,
     pub started_at: String,
     pub game_name: String,
+    #[serde(default)]
+    pub game_id: Option<String>,
     pub preview_image_url: Option<String>,
 }
 
@@ -266,6 +278,82 @@ pub struct ChannelStatus {
     pub description: Option<String>,
     pub is_live: bool,
     pub stream: Option<LiveStreamInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelPointsCustomReward {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub cost: u64,
+    pub is_enabled: bool,
+    pub is_paused: bool,
+    pub is_in_stock: bool,
+    pub is_user_input_required: bool,
+    pub background_color: Option<String>,
+    pub cooldown_expires_at: Option<String>,
+    pub image_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelPointsAutomaticReward {
+    pub id: String,
+    pub reward_type: String,
+    pub cost: u64,
+    pub default_cost: u64,
+    pub is_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelPointsInfo {
+    pub channel_id: String,
+    pub login: String,
+    pub points_name: String,
+    pub is_enabled: bool,
+    pub image_url: Option<String>,
+    pub custom_rewards: Vec<ChannelPointsCustomReward>,
+    pub automatic_rewards: Vec<ChannelPointsAutomaticReward>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchHeartbeatChannelReq {
+    pub login: String,
+    pub channel_id: String,
+    pub broadcast_id: String,
+    #[serde(default)]
+    pub game_name: Option<String>,
+    #[serde(default)]
+    pub game_id: Option<String>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchSessionStatus {
+    pub login: String,
+    pub channel_id: String,
+    pub broadcast_id: String,
+    pub minutes_watched: u32,
+    pub streak_eligible: bool,
+    pub streak_minutes_remaining: u32,
+    pub next_orb_in_minutes: u32,
+    pub orb_due: bool,
+    pub last_heartbeat_at: Option<DateTime<Utc>>,
+    pub last_http_status: Option<u16>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchTrackerSnapshot {
+    pub enabled: bool,
+    pub authenticated: bool,
+    pub spade_url: String,
+    pub max_concurrent_channels: usize,
+    pub active_channels: Vec<String>,
+    pub total_heartbeats_sent: u64,
+    pub sessions: Vec<WatchSessionStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

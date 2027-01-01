@@ -38,6 +38,39 @@ describe("Twitch IRC parser", () => {
     expect(followersOnly?.msgId).toBe("msg_followersonly");
     expect(followersOnly?.text).toBe("This room is in followers-only mode.");
   });
+
+  it("parses Watch Streak USERNOTICE milestones and resubs", () => {
+    const streakRaw =
+      "@badges=subscriber/6;color=#E85D4A;display-name=StreakFan;id=ws-1;login=streakfan;msg-id=viewermilestone;msg-param-category=watch-streak;msg-param-copoReward=450;msg-param-value=5;system-msg=StreakFan\\swatched\\s5\\sconsecutive\\sstreams\\sand\\ssparked\\sa\\swatch\\sstreak! :tmi.twitch.tv USERNOTICE #caedrel :Let's gooo!";
+    const parsed = parseIrcLine(streakRaw);
+    expect(parsed).not.toBeNull();
+    expect(parsed?.highlight).toBe("watch-streak");
+    expect(parsed?.highlightLabel).toBe("5-Stream Watch Streak");
+    expect(parsed?.systemSubtitle).toContain("5 consecutive streams");
+    expect(parsed?.text).toBe("Let's gooo!");
+
+    const resubRaw =
+      "@display-name=SubFan;id=sub-1;login=subfan;msg-id=resub;system-msg=SubFan\\ssubscribed\\sat\\sTier\\s1. :tmi.twitch.tv USERNOTICE #caedrel :Love the stream";
+    const resub = parseIrcLine(resubRaw);
+    expect(resub?.highlight).toBe("sub");
+    expect(resub?.highlightLabel).toBe("Resubscribed");
+    expect(resub?.systemSubtitle).toBe("SubFan subscribed at Tier 1.");
+  });
+
+  it("parses Highlighted Messages and Channel Points Custom Reward redemptions", () => {
+    const highlightedRaw =
+      "@display-name=BigFan;id=hl-1;msg-id=highlighted-message :bigfan!b@b.tmi.twitch.tv PRIVMSG #lirik :Look at me!";
+    const hl = parseIrcLine(highlightedRaw);
+    expect(hl?.highlight).toBe("highlighted-message");
+    expect(hl?.highlightLabel).toBe("Highlighted Message");
+
+    const rewardRaw =
+      "@custom-reward-id=reward-uuid-42;display-name=HydrateGuy;id=rw-1 :hydrateguy!h@h.tmi.twitch.tv PRIVMSG #lirik :Drink water!";
+    const rw = parseIrcLine(rewardRaw);
+    expect(rw?.highlight).toBe("reward");
+    expect(rw?.customRewardId).toBe("reward-uuid-42");
+    expect(rw?.text).toBe("Drink water!");
+  });
 });
 
 describe("Emote tokenizer", () => {

@@ -47,6 +47,8 @@ export interface AppSettings {
   prefer_native_chat: boolean;
   route_a_inject_script: boolean;
   custom_proxies: ExternalProxyConfig[];
+  watch_streak_tracking: boolean;
+  auto_sync_rewards_panel: boolean;
 }
 
 export interface PublicAuthSession {
@@ -66,6 +68,7 @@ export interface LiveStreamInfo {
   viewers_count: number;
   started_at: string;
   game_name: string;
+  game_id?: string | null;
   preview_image_url: string | null;
 }
 
@@ -77,6 +80,72 @@ export interface ChannelStatus {
   description: string | null;
   is_live: boolean;
   stream: LiveStreamInfo | null;
+}
+
+export interface ChannelPointsCustomReward {
+  id: string;
+  title: string;
+  prompt: string;
+  cost: number;
+  is_enabled: boolean;
+  is_paused: boolean;
+  is_in_stock: boolean;
+  is_user_input_required: boolean;
+  background_color: string | null;
+  cooldown_expires_at: string | null;
+  image_url: string | null;
+}
+
+export interface ChannelPointsAutomaticReward {
+  id: string;
+  reward_type: string;
+  cost: number;
+  default_cost: number;
+  is_enabled: boolean;
+}
+
+export interface ChannelPointsInfo {
+  channel_id: string;
+  login: string;
+  points_name: string;
+  is_enabled: boolean;
+  image_url: string | null;
+  custom_rewards: ChannelPointsCustomReward[];
+  automatic_rewards: ChannelPointsAutomaticReward[];
+}
+
+export interface WatchHeartbeatChannelReq {
+  login: string;
+  channel_id: string;
+  broadcast_id: string;
+  game_name?: string | null;
+  game_id?: string | null;
+  muted?: boolean;
+  hidden?: boolean;
+}
+
+export interface WatchSessionStatus {
+  login: string;
+  channel_id: string;
+  broadcast_id: string;
+  minutes_watched: number;
+  streak_eligible: boolean;
+  streak_minutes_remaining: number;
+  next_orb_in_minutes: number;
+  orb_due: boolean;
+  last_heartbeat_at: string | null;
+  last_http_status: number | null;
+  last_error: string | null;
+}
+
+export interface WatchTrackerSnapshot {
+  enabled: boolean;
+  authenticated: boolean;
+  spade_url: string;
+  max_concurrent_channels: number;
+  active_channels: string[];
+  total_heartbeats_sent: number;
+  sessions: WatchSessionStatus[];
 }
 
 export interface TokenProfile {

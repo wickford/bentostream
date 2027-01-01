@@ -6,7 +6,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::models::{AdblockManifest, ChannelStatus, LiveStreamInfo, TokenProfile};
+use crate::models::{
+    AdblockManifest, ChannelPointsAutomaticReward, ChannelPointsCustomReward, ChannelPointsInfo,
+    ChannelStatus, LiveStreamInfo, TokenProfile,
+};
 
 #[derive(Debug, Clone)]
 pub struct PlaybackToken {
@@ -84,7 +87,7 @@ impl TwitchGqlClient {
                             viewersCount
                             createdAt
                             previewImageURL(width: 440, height: 248)
-                            game { displayName name }
+                            game { id displayName name }
                             broadcaster {
                                 id
                                 login
@@ -151,6 +154,10 @@ impl TwitchGqlClient {
                             .and_then(|v| v.as_str())
                             .unwrap_or("Just Chatting")
                             .to_string(),
+                        game_id: node
+                            .pointer("/game/id")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.to_string()),
                         preview_image_url: node
                             .get("previewImageURL")
                             .and_then(|v| v.as_str())
@@ -194,7 +201,7 @@ impl TwitchGqlClient {
                             viewersCount
                             createdAt
                             previewImageURL(width: 440, height: 248)
-                            game { displayName name }
+                            game { id displayName name }
                         }
                     }
                 }"#,
@@ -260,7 +267,7 @@ impl TwitchGqlClient {
                         viewersCount
                         createdAt
                         previewImageURL(width: 440, height: 248)
-                        game { displayName name }
+                        game { id displayName name }
                     }
                 }
                 searchFor(userQuery: $term, platform: "web") {
@@ -277,7 +284,7 @@ impl TwitchGqlClient {
                                 viewersCount
                                 createdAt
                                 previewImageURL(width: 440, height: 248)
-                                game { displayName name }
+                                game { id displayName name }
                             }
                         }
                     }
@@ -463,6 +470,202 @@ impl TwitchGqlClient {
         Ok(text)
     }
 
+    pub async fn fetch_channel_points_info(
+        &self,
+        manifest: &AdblockManifest,
+        login: &str,
+    ) -> Result<ChannelPointsInfo> {
+        let clean = login.trim().to_lowercase();
+        if clean.is_empty() {
+            return Err(anyhow!("channel login cannot be empty"));
+        }
+
+        let body = json!({
+            "query": r#"query($login: String!) {
+                user(login: $login) {
+                    id
+                    login
+                    channel {
+                        id
+                        communityPointsSettings {
+                            name
+                            isEnabled
+                            image { url }
+                            customRewards {
+                                id
+                                title
+                                prompt
+                                cost
+                                isEnabled
+                                isPaused
+                                isInStock
+                                isUserInputRequired
+                                backgroundColor
+                                cooldownExpiresAt
+                                image { url }
+                                defaultImage { url }
+                            }
+                            automaticRewards {
+                                id
+                                cost
+                                defaultCost
+                                isEnabled
+                                type
+                            }
+                        }
+                    }
+                }
+            }"#,
+            "variables": { "login": clean }
+        });
+
+        let data = self
+            .post_gql(&manifest.gql.endpoint, &manifest.gql.client_id, None, &body)
+            .await?;
+
+        let user = data
+            .pointer("/data/user")
+            .filter(|v| !v.is_null())
+            .ok_or_else(|| anyhow!("Twitch channel '{}' not found", clean))?;
+
+        let channel_id = user
+            .pointer("/channel/id")
+            .or_else(|| user.get("id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+
+        let resolved_login = user
+            .get("login")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&clean)
+            .to_lowercase();
+
+        let settings = user
+            .pointer("/channel/communityPointsSettings")
+            .filter(|v| !v.is_null());
+
+        let Some(settings) = settings else {
+            return Ok(ChannelPointsInfo {
+                channel_id,
+                login: resolved_login,
+                points_name: "Channel Points".to_string(),
+                is_enabled: false,
+                image_url: None,
+                custom_rewards: vec![],
+                automatic_rewards: vec![],
+            });
+        };
+
+        let is_enabled = settings
+            .get("isEnabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let points_name = settings
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Channel Points")
+            .to_string();
+
+        let image_url = settings
+            .pointer("/image/url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+
+        let mut custom_rewards = Vec::new();
+        if let Some(arr) = settings.get("customRewards").and_then(|v| v.as_array()) {
+            for r in arr {
+                let id = r.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                let title = r.get("title").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() || title.is_empty() {
+                    continue;
+                }
+                let r_img = r
+                    .pointer("/image/url")
+                    .or_else(|| r.pointer("/defaultImage/url"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+
+                custom_rewards.push(ChannelPointsCustomReward {
+                    id: id.to_string(),
+                    title: title.to_string(),
+                    prompt: r
+                        .get("prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    cost: r.get("cost").and_then(|v| v.as_u64()).unwrap_or(0),
+                    is_enabled: r.get("isEnabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                    is_paused: r.get("isPaused").and_then(|v| v.as_bool()).unwrap_or(false),
+                    is_in_stock: r.get("isInStock").and_then(|v| v.as_bool()).unwrap_or(true),
+                    is_user_input_required: r
+                        .get("isUserInputRequired")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    background_color: r
+                        .get("backgroundColor")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()),
+                    cooldown_expires_at: r
+                        .get("cooldownExpiresAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string()),
+                    image_url: r_img,
+                });
+            }
+        }
+
+        // Surface redeemable active rewards first, ordered by cost ascending
+        custom_rewards.sort_by(|a, b| {
+            let a_avail = a.is_enabled && !a.is_paused && a.is_in_stock;
+            let b_avail = b.is_enabled && !b.is_paused && b.is_in_stock;
+            b_avail
+                .cmp(&a_avail)
+                .then_with(|| a.cost.cmp(&b.cost))
+                .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+        });
+
+        let mut automatic_rewards = Vec::new();
+        if let Some(arr) = settings.get("automaticRewards").and_then(|v| v.as_array()) {
+            for r in arr {
+                let id = r.get("id").and_then(|v| v.as_str()).unwrap_or_default();
+                let reward_type = r.get("type").and_then(|v| v.as_str()).unwrap_or_default();
+                if id.is_empty() || reward_type.is_empty() {
+                    continue;
+                }
+                let default_cost = r.get("defaultCost").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cost = r
+                    .get("cost")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(default_cost);
+                automatic_rewards.push(ChannelPointsAutomaticReward {
+                    id: id.to_string(),
+                    reward_type: reward_type.to_string(),
+                    cost,
+                    default_cost,
+                    is_enabled: r.get("isEnabled").and_then(|v| v.as_bool()).unwrap_or(true),
+                });
+            }
+        }
+
+        Ok(ChannelPointsInfo {
+            channel_id,
+            login: resolved_login,
+            points_name,
+            is_enabled,
+            image_url,
+            custom_rewards,
+            automatic_rewards,
+        })
+    }
+
     pub async fn fetch_text_url(&self, url: &str) -> Result<String> {
         let resp = self
             .http
@@ -494,6 +697,10 @@ fn parse_user_node(u: &Value) -> ChannelStatus {
             .and_then(|v| v.as_str())
             .unwrap_or("Just Chatting")
             .to_string(),
+        game_id: s
+            .pointer("/game/id")
+            .and_then(|v| v.as_str())
+            .map(|x| x.to_string()),
         preview_image_url: s
             .get("previewImageURL")
             .and_then(|v| v.as_str())

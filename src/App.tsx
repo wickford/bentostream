@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Compass,
+  Flame,
   GripVertical,
   LayoutGrid,
   MessageSquare,
@@ -9,10 +10,11 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { api } from "./api/client";
+import { api, openTwitchRewardsPanel, syncTwitchRewardsPanel } from "./api/client";
 import { AdblockModal } from "./components/AdblockModal";
 import { AuthModal } from "./components/AuthModal";
 import { BentoSelect } from "./components/BentoSelect";
+import { ChannelPointsDrawer } from "./components/ChannelPointsDrawer";
 import { ChatPanel } from "./components/ChatPanel";
 import { DiagnosticsModal } from "./components/DiagnosticsModal";
 import { DiscoverView } from "./components/DiscoverView";
@@ -22,11 +24,14 @@ import { Sidebar } from "./components/Sidebar";
 import type {
   AdblockStatusResponse,
   AppSettings,
+  ChannelPointsInfo,
   ChannelStatus,
   Folder,
   FolderStore,
   HealthResponse,
   PublicAuthSession,
+  WatchHeartbeatChannelReq,
+  WatchTrackerSnapshot,
 } from "./types";
 import { moveStreamByOffset, swapStreams } from "./utils/bentoOrder";
 import { folderColorHex, formatUptime, formatViewers, strategyLabel } from "./utils/format";
@@ -50,6 +55,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   prefer_native_chat: true,
   route_a_inject_script: true,
   custom_proxies: [],
+  watch_streak_tracking: true,
+  auto_sync_rewards_panel: true,
 };
 
 export const App: React.FC = () => {
@@ -90,7 +97,14 @@ export const App: React.FC = () => {
   const [adblockOpen, setAdblockOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [pointsDrawerOpen, setPointsDrawerOpen] = useState(false);
+  const [watchSnapshot, setWatchSnapshot] = useState<WatchTrackerSnapshot | null>(null);
+  const [channelPointsMap, setChannelPointsMap] = useState<Record<string, ChannelPointsInfo>>({});
+  const [loadingPoints, setLoadingPoints] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+
+  const channelMapRef = useRef(channelMap);
+  channelMapRef.current = channelMap;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -152,22 +166,37 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshChannelPoints = useCallback(async (login: string) => {
+    const norm = login.toLowerCase();
+    setLoadingPoints(true);
+    try {
+      const info = await api.getChannelPoints(norm);
+      setChannelPointsMap((prev) => ({ ...prev, [norm]: info }));
+    } catch {
+      // Ignore transient GQL errors
+    } finally {
+      setLoadingPoints(false);
+    }
+  }, []);
+
   // Bootstrap initial app state
   useEffect(() => {
     const init = async () => {
       try {
-        const [h, f, s, a, ab] = await Promise.all([
+        const [h, f, s, a, ab, ws] = await Promise.all([
           api.health(),
           api.getFolders(),
           api.getSettings(),
           api.getAuthSession(),
           api.getAdblockStatus(),
+          api.getWatchStatus(),
         ]);
         setHealth(h);
         setFolderStore(f);
         setSettings(s);
         setAuthSession(a);
         setAdblockStatus(ab);
+        setWatchSnapshot(ws);
       } catch (err) {
         showToast(
           err instanceof Error ? err.message : "Unable to connect to BentoStream local backend"
@@ -187,6 +216,86 @@ export const App: React.FC = () => {
     }, 45_000);
     return () => window.clearInterval(timer);
   }, [refreshTrackedChannels, refreshAdblockStatus]);
+
+  // Load Channel Points catalog & auto-sync docked First-Party Rewards panel on channel focus
+  useEffect(() => {
+    if (!focusedChannel || showingDiscover) return;
+    refreshChannelPoints(focusedChannel);
+    if (settings.auto_sync_rewards_panel) {
+      syncTwitchRewardsPanel(focusedChannel).catch(() => {});
+    }
+  }, [focusedChannel, showingDiscover, settings.auto_sync_rewards_panel, refreshChannelPoints]);
+
+  // Ensure active channels have up-to-date channel_id & broadcast_id metadata for watch tracking
+  useEffect(() => {
+    if (activeChannels.length === 0) return;
+    const missing = activeChannels.filter(
+      (ch) => !channelMapRef.current[ch]?.id || !channelMapRef.current[ch]?.stream?.id
+    );
+    if (missing.length > 0) {
+      refreshTrackedChannels(missing);
+    }
+  }, [activeChannels, refreshTrackedChannels]);
+
+  // Official Twitch Spade `minute-watched` Watch Streak & Passive Channel Points heartbeat loop.
+  // Prioritizes the focused stream + next active slot (Twitch credits up to 2 concurrent channels).
+  useEffect(() => {
+    if (
+      showingDiscover ||
+      activeChannels.length === 0 ||
+      !settings.watch_streak_tracking ||
+      !authSession ||
+      authSession.needs_reauth
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+
+    const sendPulse = async () => {
+      const ordered = focusedChannel && activeChannels.includes(focusedChannel)
+        ? [focusedChannel, ...activeChannels.filter((c) => c !== focusedChannel)]
+        : [...activeChannels];
+
+      const payload: WatchHeartbeatChannelReq[] = [];
+      for (const ch of ordered) {
+        const info = channelMapRef.current[ch];
+        if (!info?.id || !info.stream?.id) continue;
+        payload.push({
+          login: ch,
+          channel_id: info.id,
+          broadcast_id: info.stream.id,
+          game_name: info.stream.game_name ?? null,
+          game_id: info.stream.game_id ?? null,
+          muted: false,
+          hidden: document.visibilityState === "hidden",
+        });
+      }
+
+      if (payload.length === 0) return;
+      try {
+        const snap = await api.sendWatchHeartbeat(payload);
+        if (!cancelled) setWatchSnapshot(snap);
+      } catch {
+        // Ignore transient local/network errors
+      }
+    };
+
+    const initialTimer = window.setTimeout(sendPulse, 15_000);
+    const interval = window.setInterval(sendPulse, 60_000);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
+  }, [
+    showingDiscover,
+    activeChannels,
+    focusedChannel,
+    settings.watch_streak_tracking,
+    authSession?.user_id,
+    authSession?.needs_reauth,
+  ]);
 
   // Keyboard shortcuts: T for theater, C for chat, B for sidebar
   useEffect(() => {
@@ -444,7 +553,44 @@ export const App: React.FC = () => {
     await handleSaveSettings(next);
   };
 
+  const handleAckOrbClaimed = useCallback(async (login: string) => {
+    try {
+      const snap = await api.ackWatchOrb(login);
+      setWatchSnapshot(snap);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleOpenFirstPartyRewards = useCallback(
+    async (login?: string) => {
+      const target = (login || focusedChannel || "").toLowerCase();
+      if (!target) return;
+      try {
+        const detail = await openTwitchRewardsPanel(target);
+        showToast(detail);
+        const sess = watchSnapshot?.sessions.find((s) => s.login === target);
+        if (sess?.orb_due) {
+          await handleAckOrbClaimed(target);
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : "Failed to open Twitch Rewards panel"
+        );
+      }
+    },
+    [focusedChannel, watchSnapshot, handleAckOrbClaimed, showToast]
+  );
+
   const focusedInfo = focusedChannel ? channelMap[focusedChannel] : null;
+  const focusedPoints = focusedChannel ? channelPointsMap[focusedChannel] ?? null : null;
+  const focusedWatchSession = useMemo(
+    () =>
+      focusedChannel && watchSnapshot
+        ? watchSnapshot.sessions.find((s) => s.login === focusedChannel) ?? null
+        : null,
+    [focusedChannel, watchSnapshot]
+  );
   const focusedFolderId = useMemo(() => {
     if (!focusedChannel) return "";
     const match = folderStore.folders.find((f) => f.channels.includes(focusedChannel));
@@ -692,6 +838,27 @@ export const App: React.FC = () => {
                   </div>
 
                   <div className="stream-info-right">
+                    <button
+                      id="btn-stream-points-streak"
+                      className={`pill-btn ${
+                        focusedWatchSession?.orb_due
+                          ? "points-btn-orb"
+                          : focusedWatchSession?.streak_eligible
+                            ? "points-btn-eligible"
+                            : ""
+                      }`}
+                      onClick={() => setPointsDrawerOpen(true)}
+                      title="Open Watch Streak tracker, bonus orbs, and Channel Points rewards"
+                    >
+                      <Flame size={13} color={focusedWatchSession?.streak_eligible ? "var(--accent-matcha)" : "var(--accent-amber)"} />
+                      {focusedWatchSession?.orb_due
+                        ? "+50 Orb Ready"
+                        : focusedWatchSession
+                          ? `Streak ${focusedWatchSession.minutes_watched}m${
+                              focusedWatchSession.streak_eligible ? " ✓" : "/10m"
+                            }`
+                          : focusedPoints?.points_name || "Points & Streak"}
+                    </button>
                     <BentoSelect
                       direction="up"
                       align="right"
@@ -732,14 +899,39 @@ export const App: React.FC = () => {
           channelId={focusedInfo?.id ?? null}
           authSession={authSession}
           preferNativeChat={settings.prefer_native_chat}
+          channelPoints={showingDiscover ? null : focusedPoints}
+          watchSession={showingDiscover ? null : focusedWatchSession}
+          watchTrackingEnabled={settings.watch_streak_tracking}
           onToggleChatMode={handleToggleChatMode}
           onCloseChat={() => setChatVisible(false)}
           onOpenAuth={() => setAuthOpen(true)}
+          onOpenPointsDrawer={() => setPointsDrawerOpen(true)}
+          onOpenFirstPartyRewards={() => handleOpenFirstPartyRewards()}
           onSessionUpdate={(s) => setAuthSession(s)}
         />
       )}
 
       {/* Modals */}
+      {pointsDrawerOpen && focusedChannel && (
+        <ChannelPointsDrawer
+          channel={focusedChannel}
+          displayName={focusedInfo?.display_name ?? focusedChannel}
+          channelPoints={focusedPoints}
+          loadingPoints={loadingPoints}
+          watchSnapshot={watchSnapshot}
+          authSession={authSession}
+          settings={settings}
+          onClose={() => setPointsDrawerOpen(false)}
+          onSaveSettings={handleSaveSettings}
+          onOpenFirstPartyRewards={handleOpenFirstPartyRewards}
+          onAckOrbClaimed={handleAckOrbClaimed}
+          onRefreshPoints={() => refreshChannelPoints(focusedChannel)}
+          onOpenAuth={() => {
+            setPointsDrawerOpen(false);
+            setAuthOpen(true);
+          }}
+        />
+      )}
       {editingFolder.open && (
         <FolderEditModal
           folder={editingFolder.folder}

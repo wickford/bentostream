@@ -1,3 +1,10 @@
+export type ChatHighlightKind =
+  | "watch-streak"
+  | "highlighted-message"
+  | "reward"
+  | "sub"
+  | "raid";
+
 export interface ChatMessage {
   id: string;
   username: string;
@@ -9,6 +16,10 @@ export interface ChatMessage {
   isAction: boolean;
   timestamp: number;
   isSystem?: boolean;
+  highlight?: ChatHighlightKind;
+  highlightLabel?: string;
+  systemSubtitle?: string;
+  customRewardId?: string;
 }
 
 export interface ChatConnectionOptions {
@@ -95,34 +106,121 @@ export function parseIrcLine(rawLine: string): ChatMessage | null {
   if (!body) return null;
 
   const privmsgMatch = body.match(/^:([^!\s]+)![^\s]+ PRIVMSG #[^\s]+ :(.*)$/);
-  if (!privmsgMatch) return null;
+  if (privmsgMatch) {
+    const username = privmsgMatch[1];
+    let text = privmsgMatch[2];
+    let isAction = false;
+    if (text.startsWith("\x01ACTION ") && text.endsWith("\x01")) {
+      isAction = true;
+      text = text.slice(8, -1);
+    }
 
-  const username = privmsgMatch[1];
-  let text = privmsgMatch[2];
-  let isAction = false;
-  if (text.startsWith("\x01ACTION ") && text.endsWith("\x01")) {
-    isAction = true;
-    text = text.slice(8, -1);
+    const displayName = tags["display-name"] || username;
+    const color = tags["color"] || deterministicColor(username);
+    const badges = (tags["badges"] || "")
+      .split(",")
+      .map((b) => b.split("/")[0])
+      .filter(Boolean);
+
+    let highlight: ChatHighlightKind | undefined;
+    let highlightLabel: string | undefined;
+    const customRewardId = tags["custom-reward-id"] || undefined;
+
+    if (tags["msg-id"] === "highlighted-message") {
+      highlight = "highlighted-message";
+      highlightLabel = "Highlighted Message";
+    } else if (customRewardId) {
+      highlight = "reward";
+      highlightLabel = "Channel Points Redemption";
+    }
+
+    return {
+      id: tags["id"] || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      username,
+      displayName,
+      color,
+      badges,
+      emotesTag: tags["emotes"] || undefined,
+      text,
+      isAction,
+      timestamp: Date.now(),
+      highlight,
+      highlightLabel,
+      customRewardId,
+    };
   }
 
-  const displayName = tags["display-name"] || username;
-  const color = tags["color"] || deterministicColor(username);
-  const badges = (tags["badges"] || "")
-    .split(",")
-    .map((b) => b.split("/")[0])
-    .filter(Boolean);
+  const userNoticeMatch = body.match(/^:tmi\.twitch\.tv USERNOTICE #[^\s]+(?: :(.*))?$/);
+  if (userNoticeMatch) {
+    const msgId = tags["msg-id"] || "";
+    const username = tags["login"] || "viewer";
+    const displayName = tags["display-name"] || username;
+    const color = tags["color"] || deterministicColor(username);
+    const badges = (tags["badges"] || "")
+      .split(",")
+      .map((b) => b.split("/")[0])
+      .filter(Boolean);
+    const text = (userNoticeMatch[1] || "").trim();
+    const systemMsg = (tags["system-msg"] || "").trim();
 
-  return {
-    id: tags["id"] || `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-    username,
-    displayName,
-    color,
-    badges,
-    emotesTag: tags["emotes"] || undefined,
-    text,
-    isAction,
-    timestamp: Date.now(),
-  };
+    let highlight: ChatHighlightKind | undefined;
+    let highlightLabel: string | undefined;
+    let systemSubtitle = systemMsg || undefined;
+
+    if (msgId === "viewermilestone") {
+      const category = tags["msg-param-category"] || "";
+      const streakVal = tags["msg-param-value"] || "";
+      const copoReward = tags["msg-param-copoReward"] || "";
+      highlight = "watch-streak";
+      if (category === "watch-streak") {
+        highlightLabel = streakVal ? `${streakVal}-Stream Watch Streak` : "Watch Streak";
+        if (!systemSubtitle) {
+          systemSubtitle = streakVal
+            ? `${displayName} watched ${streakVal} consecutive streams${copoReward ? ` (+${copoReward} pts)` : ""}!`
+            : `${displayName} shared a Watch Streak!`;
+        }
+      } else {
+        highlightLabel = "Viewer Milestone";
+      }
+    } else if (
+      msgId === "sub" ||
+      msgId === "resub" ||
+      msgId === "subgift" ||
+      msgId === "submysterygift" ||
+      msgId === "primepaidupgrade" ||
+      msgId === "giftpaidupgrade" ||
+      msgId === "anongiftpaidupgrade"
+    ) {
+      highlight = "sub";
+      highlightLabel =
+        msgId === "resub" ? "Resubscribed" : msgId.includes("gift") ? "Gift Sub" : "Subscribed";
+    } else if (msgId === "raid") {
+      highlight = "raid";
+      highlightLabel = "Raid";
+    } else if (msgId === "announcement") {
+      highlight = "highlighted-message";
+      highlightLabel = "Announcement";
+    }
+
+    if (!text && !systemSubtitle) return null;
+
+    return {
+      id: tags["id"] || `un-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      username,
+      displayName,
+      color,
+      badges,
+      emotesTag: tags["emotes"] || undefined,
+      text,
+      isAction: false,
+      timestamp: Date.now(),
+      highlight,
+      highlightLabel,
+      systemSubtitle,
+    };
+  }
+
+  return null;
 }
 
 export class TwitchIrcClient {
